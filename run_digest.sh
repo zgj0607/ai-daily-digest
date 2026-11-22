@@ -52,8 +52,8 @@ fi
 [ -n "$_qiniu_model" ] && export QINIUYUN_MODEL="$_qiniu_model"
 unset _cloud_key _cloud_base _cloud_model _qiniu_key _qiniu_base _qiniu_model
 
-# 本地模型单独配置，不覆盖上面的云端 OPENAI_*
-export LOCAL_LLM_MODEL="qwen3.6-27b"
+# 本地翻译模型单独配置。博客翻译走 Hy-MT2 1.8B（:8010），不覆盖云端 OPENAI_*。
+export LOCAL_LLM_MODEL="hy-mt2-1.8b"
 export LOCAL_LLM_API_KEY="${KEY:-${LITELLM_MASTER_KEY:-sk-litellm-local}}"
 
 # .env 里空值不覆盖默认
@@ -62,21 +62,22 @@ export AI_UBUNTU_USER="${AI_UBUNTU_USER:-zhou}"
 export AI_PC_MAC_ADDRESS="${AI_PC_MAC_ADDRESS:-74:56:3c:3f:2a:4d}"
 [ -z "$AI_PC_MAC_ADDRESS" ] && export AI_PC_MAC_ADDRESS="74:56:3c:3f:2a:4d"
 UBUNTU_HOST="$AI_UBUNTU_HOST"
-export LOCAL_LLM_API_BASE="http://${UBUNTU_HOST}:8000/v1"
-_channels="本地 ${LOCAL_LLM_MODEL}"
+export LOCAL_LLM_API_BASE="http://${UBUNTU_HOST}:8010/v1"
+_channels="本地翻译 ${LOCAL_LLM_MODEL}"
 if [ -n "${OPENAI_API_KEY:-}" ] && [ -n "${OPENAI_API_BASE:-}" ]; then
-  _channels="${_channels} + 云端 ${OPENAI_MODEL:-qwen} (${OPENAI_API_BASE})"
+  _channels="${_channels} + 云端评分 ${OPENAI_MODEL:-qwen} (${OPENAI_API_BASE})"
 fi
 if [ -n "${QINIUYUN_API_KEY:-}" ] && [ -n "${QINIUYUN_API_BASE:-}" ] && [ -n "${QINIUYUN_MODEL:-}" ]; then
-  _channels="${_channels} + 七牛云 ${QINIUYUN_MODEL} (${QINIUYUN_API_BASE})"
+  _channels="${_channels} + 七牛云翻译 ${QINIUYUN_MODEL} (${QINIUYUN_API_BASE})"
 fi
-echo "[digest] 翻译通道: ${_channels}"
+echo "[digest] 模型通道: ${_channels}"
 unset _channels
 
 REMOTE_GPU="$PIPELINE_DIR/mac/scripts/remote-gpu.sh"
 REMOTE_POWER="$PIPELINE_DIR/mac/scripts/remote-power.sh"
-LLM_HEALTH="http://${UBUNTU_HOST}:8000/health"
-LLM_MODELS="http://${UBUNTU_HOST}:8000/v1/models"
+LLM_HEALTH="http://${UBUNTU_HOST}:8010/health"
+LLM_MODELS="http://${UBUNTU_HOST}:8010/v1/models"
+LLM_MODEL_NAME="${LOCAL_LLM_MODEL}"
 
 llm_ready() {
   [ "$(curl -sS -o /dev/null -w '%{http_code}' "$LLM_HEALTH" 2>/dev/null || true)" = "200" ] || return 1
@@ -108,18 +109,18 @@ ensure_llm() {
     return 1
   }
 
-  echo "[digest] 启动 LLM..."
-  bash "$REMOTE_GPU" start llm
+  echo "[digest] 启动翻译模型 ${LLM_MODEL_NAME}..."
+  bash "$REMOTE_GPU" start "$LLM_MODEL_NAME"
 
-  echo "[digest] 等待 LLM 加载..."
+  echo "[digest] 等待翻译模型加载..."
   for _ in $(seq 1 18); do
     if llm_ready; then
-      echo "[digest] LLM 模型已就绪"
+      echo "[digest] 翻译模型已就绪: ${LLM_MODEL_NAME}"
       return 0
     fi
     sleep 10
   done
-  echo "[digest] 错误: LLM 模型加载超时"
+  echo "[digest] 错误: 翻译模型加载超时 (${LLM_MODEL_NAME})"
   return 1
 }
 

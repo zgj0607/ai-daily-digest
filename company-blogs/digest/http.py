@@ -19,16 +19,17 @@ _BROWSER_PROFILES = ("chrome124", "safari184", "chrome120")
 
 
 class Fetcher:
-    """全局限速 + 每线程独立 Session。请求使用浏览器指纹，避免站点按爬虫拦截。"""
+    """按域名限速 + 每线程独立 Session。请求使用浏览器指纹，避免站点按爬虫拦截。"""
 
     def __init__(self, interval_seconds: float) -> None:
-        self.interval_seconds = interval_seconds
+        self.interval_seconds = max(0.0, interval_seconds)
         self.timeout = (15, 40)
-        self._last_request = 0.0
-        self._rate_lock = threading.Lock()
         self._local = threading.local()
         self._sessions: list = []
         self._sessions_lock = threading.Lock()
+        self._host_last: dict[str, float] = {}
+        self._host_rate_locks: dict[str, threading.Lock] = {}
+        self._rate_guard = threading.Lock()
         self._serial_hosts: set[str] = set()
         self._host_locks: dict[str, threading.Lock] = {}
         self._serial_guard = threading.Lock()
@@ -70,13 +71,26 @@ class Fetcher:
         self._drop_session()
         self._local.profile = 0
 
-    def _rate_limit(self) -> None:
-        """只在限速时持锁；网络 IO 在锁外进行。"""
-        with self._rate_lock:
-            elapsed = time.monotonic() - self._last_request
-            if self._last_request and elapsed < self.interval_seconds:
-                time.sleep(self.interval_seconds - elapsed)
-            self._last_request = time.monotonic()
+    def _rate_lock_for(self, host: str) -> threading.Lock:
+        with self._rate_guard:
+            lock = self._host_rate_locks.get(host)
+            if lock is None:
+                lock = threading.Lock()
+                self._host_rate_locks[host] = lock
+            return lock
+
+    def _rate_limit(self, host: str) -> None:
+        """同一域名间隔请求；不同域名可并行。"""
+        if self.interval_seconds <= 0:
+            return
+        lock = self._rate_lock_for(host)
+        with lock:
+            now = time.monotonic()
+            last = self._host_last.get(host, 0.0)
+            wait = self.interval_seconds - (now - last)
+            if wait > 0:
+                time.sleep(wait)
+            self._host_last[host] = time.monotonic()
 
     def _host(self, url: str) -> str:
         return (urlparse(url).hostname or "").lower()
@@ -102,20 +116,20 @@ class Fetcher:
         host = self._host(url)
         if self._is_serial(host):
             with self._host_lock(host):
-                return self._get(url, serial=True)
+                return self._get(url, host, serial=True)
         try:
-            return self._get(url, serial=False)
+            return self._get(url, host, serial=False)
         except _CloudflareBlock:
             # 并行请求会触发整站 403。改成这个域名一次只发一个请求再试。
             self._mark_serial(host)
             with self._host_lock(host):
-                return self._get(url, serial=True)
+                return self._get(url, host, serial=True)
 
-    def _get(self, url: str, serial: bool):
+    def _get(self, url: str, host: str, serial: bool):
         last_error: Exception = RuntimeError("没有响应")
         attempts = len(_BROWSER_PROFILES) if serial else 1
         for attempt in range(attempts):
-            self._rate_limit()
+            self._rate_limit(host)
             try:
                 response = self._session().get(url, timeout=self.timeout, allow_redirects=True)
             except OSError as exc:

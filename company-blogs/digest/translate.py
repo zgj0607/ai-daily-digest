@@ -14,17 +14,16 @@ from digest.config import PROJECT_ROOT
 from digest.ui import board
 
 LOCAL_DEFAULT_HOST = "192.168.110.38"
-LOCAL_DEFAULT_MODEL = "qwen3.6-27b"
+LOCAL_DEFAULT_MODEL = "hy-mt2-1.8b"
 LOCAL_DEFAULT_API_KEY = "sk-litellm-local"
-GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
-# 云端一篇尽量一次请求。Coding Plan 每 5 小时只有 6000 次，按 8 段一批会把额度用在往返上。
-_ONE_CALL_CHARS = 18000
-_SPLIT_CHARS = 14000
-# 本地 Qwen 上下文是 8096 token，含提示词和译文。整篇送入会失败并落到兜底模型。
-_LOCAL_CONTEXT = 8096
-_LOCAL_MARGIN = 96
-_channel_limit = 3
-# Coding Plan 并发由平台动态分配，没有公开固定值。起步 8，跑顺就加，顶到拒绝再降。
+# 七牛等云端一篇尽量一次请求。并发起步 8，跑顺就加。
+_ONE_CALL_CHARS = 24000
+_SPLIT_CHARS = 18000
+# Hy-MT2 1.8B 上下文 32768 token。输入+译文大约对半分，按 token 预算尽量填满再并发。
+_LOCAL_CONTEXT = 32768
+_LOCAL_MARGIN = 256
+_channel_limit = 8
+# 七牛等云端并发。起步 8，跑顺就加，顶到拒绝再降。
 _CLOUD_FLOOR = 4
 _CLOUD_START = 8
 _CLOUD_CEILING = 20
@@ -32,7 +31,7 @@ _HTTP = threading.local()
 
 
 def configure_llm_concurrency(limit: int) -> None:
-    """本地模型的并发上限。云端 Coding Plan 使用单独的更高上限。"""
+    """本地翻译模型的并发上限。云端通道使用单独的更高上限。"""
     global _channel_limit
     _channel_limit = max(1, limit)
 
@@ -157,7 +156,7 @@ class Translator:
 def _build_client():
     local_base = (
         os.environ.get("LOCAL_LLM_API_BASE", "").strip()
-        or f"http://{os.environ.get('AI_UBUNTU_HOST', '').strip() or LOCAL_DEFAULT_HOST}:8000/v1"
+        or f"http://{os.environ.get('AI_UBUNTU_HOST', '').strip() or LOCAL_DEFAULT_HOST}:8010/v1"
     ).rstrip("/")
     local_model = os.environ.get("LOCAL_LLM_MODEL", "").strip() or LOCAL_DEFAULT_MODEL
     local_key = (
@@ -165,38 +164,30 @@ def _build_client():
         or os.environ.get("LITELLM_MASTER_KEY", "").strip()
         or LOCAL_DEFAULT_API_KEY
     )
-    cloud_key = os.environ.get("OPENAI_API_KEY", "").strip()
-    cloud_base = os.environ.get("OPENAI_API_BASE", "").strip().rstrip("/")
-    cloud_model = os.environ.get("OPENAI_MODEL", "").strip()
     qiniu_key = os.environ.get("QINIUYUN_API_KEY", "").strip()
     qiniu_base = os.environ.get("QINIUYUN_API_BASE", "").strip().rstrip("/")
     qiniu_model = os.environ.get("QINIUYUN_MODEL", "").strip()
-    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
 
-    # 本地按 llm_concurrency，并且先按 8096 token 切段。云端整篇一次请求。
+    # 本地按 llm_concurrency 把 32k 窗口尽量填满后并发。公司博客不再调用百炼 / Gemini。
     def _call_local(prompt: str) -> str:
         room = _output_room(prompt)
         if room is None:
             raise RuntimeError(f"本地上下文不足（窗口 {_LOCAL_CONTEXT} token）")
-        return _call_openai(prompt, local_key, local_base, local_model, max_tokens=room)
+        return _call_openai(
+            prompt,
+            local_key,
+            local_base,
+            local_model,
+            max_tokens=room,
+            qwen_thinking=False,
+            temperature=0.7,
+            top_p=0.6,
+            extra={"top_k": 20, "repetition_penalty": 1.05},
+        )
 
     pool: list[tuple[str, object, int, str]] = [
-        (f"本地 Qwen ({local_base}, model={local_model})", _call_local, _channel_limit, "local"),
+        (f"本地 Hy-MT ({local_base}, model={local_model})", _call_local, _channel_limit, "local"),
     ]
-    if cloud_key and cloud_base and cloud_base != local_base:
-        pool.append((
-            f"云端 Qwen ({cloud_base}, model={cloud_model or 'qwen'})",
-            lambda prompt, key=cloud_key, base=cloud_base, model=cloud_model: _call_openai(
-                prompt,
-                key,
-                base,
-                model or "qwen-plus",
-                max_tokens=16384,
-                extra={"enable_thinking": False},
-            ),
-            _CLOUD_CEILING,
-            "cloud",
-        ))
     if qiniu_key and qiniu_base and qiniu_model and qiniu_base != local_base:
         pool.append((
             f"七牛云 ({qiniu_base}, model={qiniu_model})",
@@ -206,13 +197,11 @@ def _build_client():
                 base,
                 model,
                 max_tokens=16384,
+                qwen_thinking=False,
             ),
             _CLOUD_CEILING,
             "cloud",
         ))
-    fallbacks: list[tuple[str, object]] = []
-    if gemini_key:
-        fallbacks.append(("Gemini", lambda prompt: _call_gemini(prompt, gemini_key)))
 
     inflight = [0] * len(pool)
     closed: set[int] = set()
@@ -225,10 +214,10 @@ def _build_client():
         + " | ".join(
             f"{name} 同时 {live[i]} 篇"
             + (f"，最多 {limit} 篇" if kind == "cloud" else "")
-            + ("，按 8096 token 切段" if kind == "local" else "，整篇一次请求")
+            + (f"，按 {_LOCAL_CONTEXT} token 切段" if kind == "local" else "，整篇一次请求")
             for i, (name, _, limit, kind) in enumerate(pool)
         )
-        + "。云端跑顺会加并发；超限只降速重试，5 小时额度用尽才关闭"
+        + ("。云端跑顺会加并发；超限只降速重试，额度用尽才关闭" if any(k == "cloud" for *_, k in pool) else "")
     )
 
     def _close_one(index: int) -> bool:
@@ -355,18 +344,10 @@ def _build_client():
                 _release(index)
             if pause:
                 time.sleep(pause)
-        for name, provider in fallbacks:
-            try:
-                text = provider(prompt)
-                if str(text).strip():
-                    return str(text)
-                raise RuntimeError("返回内容为空")
-            except Exception as exc:
-                errors.append(f"{name}: {exc}")
         raise RuntimeError("所有翻译接口都失败: " + " | ".join(errors))
 
     def translate_jobs(jobs: list[tuple[int, str]], title: str) -> tuple[str, list[str]]:
-        """先占一个模型名额。本地按段落切到 8096 token 内；云端仍整篇一次请求。"""
+        """先占一个模型名额。本地按段落切到上下文窗口内；云端仍整篇一次请求。"""
         index = _reserve(set())
         if index is None:
             return _translate_blocks([content for _, content in jobs], call, title)
@@ -391,7 +372,8 @@ def _build_client():
             if index is not None:
                 _release(index)
 
-    return call, len(pool), sum(item[2] for item in pool), translate_jobs
+    # 线程数按起步并发之和（本地+云端可并行），不要把云端 ceiling 累加进来。
+    return call, len(pool), max(1, sum(live)), translate_jobs
 
 
 def _http() -> requests.Session:
@@ -428,7 +410,7 @@ def _pack_jobs(
 
 
 def _estimate_tokens(text: str) -> int:
-    """偏保守的 Qwen token 估算：中文约 1.2 字一个 token，其余约 2.5 字符一个。"""
+    """偏保守的 token 估算：中文约 1.2 字一个 token，其余约 2.5 字符一个。"""
     if not text:
         return 0
     cjk = len(_CN.findall(text))
@@ -459,12 +441,13 @@ def _translation_prompt(blocks: list[str], title: str = "") -> str:
 
 
 def _local_budget_ok(blocks: list[str], title: str) -> bool:
+    """输入+译文都要落在 32k 窗口内。译文按 1.2 倍原文 token 预留。"""
     if not blocks:
         return True
     room = _output_room(_translation_prompt(blocks, title))
     if room is None:
         return False
-    output_tokens = int(sum(_estimate_tokens(block) for block in blocks) * 1.35) + 48
+    output_tokens = int(sum(_estimate_tokens(block) for block in blocks) * 1.2) + 64
     return room >= output_tokens
 
 
@@ -518,7 +501,7 @@ def _fitting_pieces(index: int, content: str, title: str) -> list[tuple[int, str
 
 
 def _pack_local_jobs(jobs: list[tuple[int, str]], title: str) -> list[list[tuple[int, str]]]:
-    """本地默认按段落切开，每批提示词加译文都落在 8096 token 以内。"""
+    """本地默认按段落切开，每批提示词加译文都落在本地上下文窗口以内。"""
     pieces: list[tuple[int, str]] = []
     for index, content in jobs:
         pieces.extend(_fitting_pieces(index, content, title))
@@ -665,25 +648,6 @@ def _accept_title(original: str, translated: str) -> str:
     if not text or len(text) > 180 or text == original:
         return ""
     return text
-
-
-def _call_gemini(prompt: str, api_key: str) -> str:
-    response = _http().post(
-        GEMINI_API_URL,
-        params={"key": api_key},
-        json={
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.3, "topP": 0.8, "topK": 40},
-        },
-        timeout=300,
-    )
-    if not response.ok:
-        raise RuntimeError(f"Gemini API error ({response.status_code}): {response.text[:500]}")
-    data = response.json()
-    candidates = data.get("candidates") or []
-    parts = (((candidates[0].get("content") or {}).get("parts")) if candidates else None) or []
-    text = parts[0].get("text") if parts else ""
-    return text or ""
 
 
 def _call_openai(

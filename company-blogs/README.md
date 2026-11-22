@@ -12,7 +12,7 @@
 cd company-blogs
 # 依赖装到本机全局环境：pip3 install -r requirements.txt
 python3 -m digest run
-python3 -m digest run --article-concurrency 3 --llm-concurrency 3
+python3 -m digest run --article-concurrency 8 --llm-concurrency 8
 python3 -m digest status
 python3 -m digest titles   # 只把已保存笔记的英文标题译成中文，不改正文
 python3 -m digest clippings   # 扫描日报剪藏，英文标题和未译正文一次性译成中文
@@ -20,4 +20,4 @@ python3 -m digest clippings   # 扫描日报剪藏，英文标题和未译正文
 
 `bash run_digest.sh --titles` 会先启动 Ubuntu 上的本地模型，扫完标题后再关机。
 
-站点与并行参数在 `sources.yaml`（`source_concurrency` / `article_concurrency` / `llm_concurrency`）。`llm_concurrency` 是每个翻译模型各自的并发。翻译同时使用本地 `LOCAL_LLM_*`、Coding Plan 云端千问（`OPENAI_*`）和七牛云（`QINIUYUN_API_KEY` / `QINIUYUN_API_BASE` / `QINIUYUN_MODEL`）。本地并发看 `llm_concurrency`，上下文 8096 token，按段落切开后再译。云端一篇一次请求，并发从 8 路加到最多 20 路；平台拒绝并发时只降速重试。这样避免把 Coding Plan 每 5 小时 6000 次请求打在分段往返上。5 小时或周/月额度用尽才关闭该模型。标题并进该模型的第一次请求。全部失败再用 `GEMINI_API_KEY`。
+站点与并行参数在 `sources.yaml`（发现 6 / 爬取 8 / 翻译 8）。发现完成后立刻开爬，爬完立刻进翻译，三段重叠。按域名限速，HTTP 用浏览器指纹。`llm_concurrency` 是本地 Hy-MT2 并发。翻译走本地 Hy-MT2 1.8B（`:8010`）和可选七牛云；不再调用百炼 / Gemini。本地按 32768 token 装箱后 8 路并发；云端整篇一次请求，起步 8 最多 20。

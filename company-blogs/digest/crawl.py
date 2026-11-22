@@ -4,7 +4,7 @@ from __future__ import annotations
 import gzip
 import re
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from pathlib import Path
 from queue import Queue
@@ -132,6 +132,13 @@ class _Progress:
             self.ready = True
             self._emit()
 
+    def add(self, crawl_delta: int, translate_delta: int) -> None:
+        with self._lock:
+            self.crawl_total += crawl_delta
+            self.translate_total += translate_delta
+            self.ready = True
+            self._emit()
+
     def note_crawl(self, ok: bool) -> None:
         with self._lock:
             self.crawl_done += 1
@@ -176,7 +183,7 @@ def run(
     pipeline = (
         f"流水线: 发现={settings.source_concurrency}, "
         f"爬取={crawl_workers}, 翻译线程={translate_workers}"
-        f"（本地同时 {settings.llm_concurrency} 篇并按 8096 token 切段，云端 Coding Plan 从 8 篇加到最多 20 篇）"
+        f"（本地 Hy-MT 同时 {settings.llm_concurrency} 篇并按上下文切段）"
     )
     print(f"[digest] {pipeline}")
     view = _View(pipeline)
@@ -220,6 +227,8 @@ def run(
     view.discover_total = len(sources)
     view.refresh()
     board.start()
+    crawl_pool = ThreadPoolExecutor(max_workers=crawl_workers, thread_name_prefix="crawl")
+    crawl_futures: dict = {}
     try:
         # 上次没译完的笔记全部进队列，和本次新文一起翻译
         backlog = state.needs_translate()
@@ -233,70 +242,78 @@ def run(
                 )
             )
 
-        with ThreadPoolExecutor(max_workers=settings.source_concurrency) as pool:
-            futures = {
-                pool.submit(_discover_source, state, fetcher, source, view): source for source in sources
-            }
-            for future in as_completed(futures):
-                source = futures[future]
-                try:
-                    count, error = future.result()
-                    reports[source.id].discovered = count
-                    reports[source.id].error = error
-                except Exception as exc:
-                    reports[source.id].error = str(exc)
-                    view.discover_end(source.name, 0, str(exc))
+        saved_n, translated_n, _ = state.library_counts([s.id for s in sources])
+        limit_note = f"，每源上限 {limit} 篇" if limit is not None else ""
+        view.set_plan(
+            f"数据库比对: 已爬取 {saved_n} 篇，已翻译 {translated_n} 篇",
+            f"发现与爬取并行；未译积压 {len(backlog)} 篇{limit_note}",
+        )
+        progress.arm(0, len(backlog))
 
-        jobs: list[tuple[Source, ArticleRow]] = []
-        for source in sources:
-            if reports[source.id].error:
-                continue
+        def enqueue_crawl(source: Source) -> int:
+            queued = 0
             for row in state.pending(source.id, settings.max_attempts, limit):
                 if not _article_url(row.url):
                     state.skip(source.id, row.url, "不是文章链接")
                 elif source.accepts(row.url):
-                    jobs.append((source, row))
+                    crawl_futures[
+                        crawl_pool.submit(_crawl_article, settings, state, fetcher, source, row)
+                    ] = (source, row)
+                    queued += 1
                 else:
                     state.skip(source.id, row.url, "短链接仅为重定向，改抓规范地址")
+            if queued:
+                progress.add(queued, queued)
+            return queued
 
-        saved_n, translated_n, _ = state.library_counts([s.id for s in sources])
-        need_crawl = len(jobs)
-        need_translate = len(backlog) + need_crawl
-        backlog_note = f"未译积压 {len(backlog)} 篇"
-        limit_note = f"，每源上限 {limit} 篇" if limit is not None else ""
-        view.set_plan(
-            f"数据库比对: 已爬取 {saved_n} 篇，已翻译 {translated_n} 篇",
-            f"本次需要爬取 {need_crawl} 篇{limit_note}，需要翻译 {need_translate} 篇"
-            f"（{backlog_note}，新爬取 {need_crawl} 篇落盘后翻译）",
-        )
-        progress.arm(need_crawl, need_translate)
-        if jobs:
-            with ThreadPoolExecutor(max_workers=crawl_workers, thread_name_prefix="crawl") as pool:
-                futures = {
-                    pool.submit(_crawl_article, settings, state, fetcher, source, row): (source, row)
-                    for source, row in jobs
-                }
-                for future in as_completed(futures):
-                    source, row = futures[future]
-                    try:
-                        ok, message, saved = future.result()
-                    except Exception as exc:
-                        ok, message, saved = False, str(exc), None
-                        state.mark_failed(source.id, row.url, message)
-                    if ok and saved:
-                        reports[source.id].saved += 1
-                        translate_q.put(saved)
-                        board.log_crawl(f"[{source.id}] 已落盘 {message}")
-                        progress.note_crawl(True)
-                        continue
-                    reports[source.id].failed += 1
-                    board.log_crawl(f"[{source.id}] 爬取失败 {row.url}: {message}")
-                    progress.note_crawl(False)
+        def handle_crawl(future) -> None:
+            source, row = crawl_futures.pop(future)
+            try:
+                ok, message, saved = future.result()
+            except Exception as exc:
+                ok, message, saved = False, str(exc), None
+                state.mark_failed(source.id, row.url, message)
+            if ok and saved:
+                reports[source.id].saved += 1
+                translate_q.put(saved)
+                board.log_crawl(f"[{source.id}] 已落盘 {message}")
+                progress.note_crawl(True)
+                return
+            reports[source.id].failed += 1
+            board.log_crawl(f"[{source.id}] 爬取失败 {row.url}: {message}")
+            progress.note_crawl(False)
+
+        with ThreadPoolExecutor(max_workers=settings.source_concurrency) as pool:
+            discover_futures = {
+                pool.submit(_discover_source, state, fetcher, source, view): source
+                for source in sources
+            }
+            # 发现完成的源立刻开爬；爬完立刻进翻译队列，三段重叠。
+            while discover_futures or crawl_futures:
+                done, _ = wait(
+                    set(discover_futures) | set(crawl_futures),
+                    return_when=FIRST_COMPLETED,
+                )
+                for future in done:
+                    if future in discover_futures:
+                        source = discover_futures.pop(future)
+                        try:
+                            count, error = future.result()
+                            reports[source.id].discovered = count
+                            reports[source.id].error = error
+                        except Exception as exc:
+                            reports[source.id].error = str(exc)
+                            view.discover_end(source.name, 0, str(exc))
+                        if not reports[source.id].error:
+                            enqueue_crawl(source)
+                    else:
+                        handle_crawl(future)
 
         for source in sources:
             if not reports[source.id].error:
                 state.finish_source(source.id, bootstrapped=limit is None, error="")
     finally:
+        crawl_pool.shutdown(wait=True)
         view.set_plan("等待翻译队列清空…")
         translate_q.join()
         for _ in range(translate_workers):
@@ -612,9 +629,17 @@ def _child_text(node: ET.Element, name: str) -> str:
     return ""
 
 
+_sitemap_cache: dict[str, list[tuple[str, str]]] = {}
+_sitemap_lock = threading.Lock()
+
+
 def _sitemap_urls(fetcher: Fetcher, url: str, depth: int) -> list[tuple[str, str]]:
     if depth > 3:
         return []
+    with _sitemap_lock:
+        cached = _sitemap_cache.get(url)
+    if cached is not None:
+        return cached
     try:
         root = ET.fromstring(_strip_bom(fetcher.bytes(url)))
     except (ET.ParseError, RuntimeError) as exc:
@@ -630,12 +655,17 @@ def _sitemap_urls(fetcher: Fetcher, url: str, depth: int) -> list[tuple[str, str
             loc = _child_text(node, "loc")
             if loc:
                 found.extend(_sitemap_urls(fetcher, loc, depth + 1))
+        with _sitemap_lock:
+            _sitemap_cache[url] = found
         return found
-    return [
+    urls = [
         (loc, _child_text(node, "lastmod"))
         for node in root
         if _local(node.tag) == "url" and (loc := _child_text(node, "loc"))
     ]
+    with _sitemap_lock:
+        _sitemap_cache[url] = urls
+    return urls
 
 
 def _feed_entries(payload: bytes) -> list[tuple[str, str, str]]:

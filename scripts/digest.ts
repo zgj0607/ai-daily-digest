@@ -22,7 +22,7 @@ import type {
 } from './types.ts';
 import { parseJsonResponse, parsePositiveInt, runWithConcurrency } from './utils.ts';
 
-/** 爬取阶段结束后、真正调用大模型前，按需启动本地 LLM（由 DIGEST_ENSURE_LLM_CMD 指定） */
+/** 剪藏翻译前按需启动本地 Hy-MT（由 DIGEST_ENSURE_LLM_CMD 指定） */
 async function ensureLLMReady(): Promise<void> {
   const cmd = process.env.DIGEST_ENSURE_LLM_CMD?.trim();
   if (!cmd) return;
@@ -46,7 +46,6 @@ async function ensureLLMReady(): Promise<void> {
 // Constants
 // ============================================================================
 
-const GEMINI_API_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent';
 const OPENAI_DEFAULT_API_BASE = 'https://api.openai.com/v1';
 const OPENAI_DEFAULT_MODEL = 'gpt-4o-mini';
 const FEED_FETCH_TIMEOUT_MS = 15_000;
@@ -54,27 +53,27 @@ const DEFAULT_FEED_CONCURRENCY = 50;
 const DEFAULT_CLIPPINGS_DIR = '/Users/zhou/Documents/PycharmProject/my-kb/raw/clippings';
 
 /**
- * 本地 RTX 4090 (24GB) + Qwen3.6-27B / vLLM 调参要点：
- * - 单卡 KV cache 有限，并发过高只会排队、挤占显存，吞吐不升反降
- * - vLLM continuous batching：2~4 路并发 + 更大「单请求内文章数」更划算
- * - 评分输出短 → batch 可更大；摘要/翻译输出长 → batch 略小
+ * 本地 RTX 4090 + Hy-MT2 1.8B（翻译，:8010）调参要点：
+ * - 1.8B FP8 显存很轻，max-num-seqs=8，翻译并发可提到 8
+ * - 评分/摘要仍走云端通用模型；本地 Hy-MT 只做剪藏翻译
  */
 const LOCAL_LLM_PROFILE = {
   aiConcurrency: 3,
   scoreBatchSize: 10,
   summaryBatchSize: 6,
-  clippingsConcurrency: 3,
-  translateBatch: 8,
-  translateConcurrency: 2,
+  clippingsConcurrency: 8,
+  // 32k 窗口按字符预算装箱，这里只是兜底上限；真正切分在 clippings.ts。
+  translateBatch: 64,
+  translateConcurrency: 8,
 } as const;
 
 const CLOUD_LLM_PROFILE = {
   aiConcurrency: 6,
   scoreBatchSize: 12,
   summaryBatchSize: 8,
-  clippingsConcurrency: 4,
-  translateBatch: 8,
-  translateConcurrency: 3,
+  clippingsConcurrency: 8,
+  translateBatch: 64,
+  translateConcurrency: 8,
 } as const;
 
 type LlmProfile = typeof LOCAL_LLM_PROFILE;
@@ -90,7 +89,7 @@ function resolveLlmProfile(apiBase: string | undefined): LlmProfile {
 
 const RSS_FEEDS_FILE = new URL('../rss.txt', import.meta.url);
 
-interface GeminiScoringResult {
+interface ScoringResult {
   results: Array<{
     index: number;
     relevance: number;
@@ -102,7 +101,7 @@ interface GeminiScoringResult {
   }>;
 }
 
-interface GeminiSummaryResult {
+interface SummaryResult {
   results: Array<{
     index: number;
     titleZh: string;
@@ -440,47 +439,38 @@ async function fetchAllFeeds(
 }
 
 // ============================================================================
-// AI Providers (Gemini + OpenAI-compatible fallback)
+// AI Providers (OpenAI-compatible)
 // ============================================================================
-
-async function callGemini(prompt: string, apiKey: string): Promise<string> {
-  const response = await fetch(`${GEMINI_API_URL}?key=${apiKey}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: {
-        temperature: 0.3,
-        topP: 0.8,
-        topK: 40,
-      },
-    }),
-  });
-  
-  if (!response.ok) {
-    const errorText = await response.text().catch(() => 'Unknown error');
-    throw new Error(`Gemini API error (${response.status}): ${errorText}`);
-  }
-  
-  const data = await response.json() as {
-    candidates?: Array<{
-      content?: { parts?: Array<{ text?: string }> };
-    }>;
-  };
-  
-  return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
-}
 
 async function callOpenAICompatible(
   prompt: string,
   apiKey: string,
   apiBase: string,
-  model: string
+  model: string,
+  options?: {
+    temperature?: number;
+    top_p?: number;
+    top_k?: number;
+    repetition_penalty?: number;
+  }
 ): Promise<string> {
   const normalizedBase = apiBase.replace(/\/+$/, '');
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 300_000); // 300 second timeout (5 min for large batches on local GPU)
-  
+  const temperature = options?.temperature ?? 0.3;
+  const top_p = options?.top_p ?? 0.8;
+  const body: Record<string, unknown> = {
+    model,
+    messages: [{ role: 'user', content: prompt }],
+    temperature,
+    top_p,
+  };
+  if (options?.top_k != null) body.top_k = options.top_k;
+  if (options?.repetition_penalty != null) body.repetition_penalty = options.repetition_penalty;
+  if (!/hy-mt|hymt/i.test(model)) {
+    body.chat_template_kwargs = { enable_thinking: false };
+  }
+
   try {
     const response = await fetch(`${normalizedBase}/chat/completions`, {
       method: 'POST',
@@ -488,13 +478,7 @@ async function callOpenAICompatible(
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${apiKey}`,
       },
-      body: JSON.stringify({
-        model,
-        messages: [{ role: 'user', content: prompt }],
-        temperature: 0.3,
-        top_p: 0.8,
-        chat_template_kwargs: { enable_thinking: false },
-      }),
+      body: JSON.stringify(body),
       signal: controller.signal,
     });
 
@@ -548,7 +532,7 @@ function isRateLimited(reason: string): boolean {
   return /429|rate limit|ratelimit|too many requests|throttl|quota|限流|请求频率|requestlimit/i.test(reason);
 }
 
-const PER_MODEL_CONCURRENCY = 3;
+const PER_MODEL_CONCURRENCY = 8;
 
 function createLimiter(limit: number) {
   let active = 0;
@@ -573,7 +557,7 @@ function createLimiter(limit: number) {
   };
 }
 
-/** 剪藏翻译：本地与云端各 3 路并发。云端限流后关闭该通道。 */
+/** 剪藏翻译：本地 Hy-MT 默认 8 路并发。 */
 function createClippingTranslateClient(backends: TranslateBackend[], fallback: AIClient): AIClient {
   const pool = backends.filter(item => item.apiKey && item.apiBase && item.model);
   if (!pool.length) return fallback;
@@ -609,7 +593,12 @@ function createClippingTranslateClient(backends: TranslateBackend[], fallback: A
         tried.add(index);
         const backend = pool[index]!;
         try {
-          const text = await callOpenAICompatible(prompt, backend.apiKey, backend.apiBase, backend.model);
+          const text = await callOpenAICompatible(prompt, backend.apiKey, backend.apiBase, backend.model, {
+            temperature: 0.7,
+            top_p: 0.6,
+            top_k: 20,
+            repetition_penalty: 1.05,
+          });
           if (!text.trim()) throw new Error('返回内容为空');
           return text;
         } catch (error) {
@@ -618,7 +607,7 @@ function createClippingTranslateClient(backends: TranslateBackend[], fallback: A
           if (backend.cloud && isRateLimited(reason)) {
             if (!cloudClosed) {
               cloudClosed = true;
-              console.warn(`[digest] 云端千问触发限流（5小时6000次），后续翻译改走本地模型。原因: ${reason}`);
+              console.warn(`[digest] 云端翻译触发限流，后续改走本地模型。原因: ${reason}`);
             }
           } else {
             console.warn(`[digest] ${backend.name} 翻译失败，改试其他通道。原因: ${reason}`);
@@ -638,48 +627,20 @@ function createClippingTranslateClient(backends: TranslateBackend[], fallback: A
 }
 
 function createAIClient(config: {
-  geminiApiKey?: string;
   openaiApiKey?: string;
   openaiApiBase?: string;
   openaiModel?: string;
 }): AIClient {
-  const state = {
-    geminiApiKey: config.geminiApiKey?.trim() || '',
-    openaiApiKey: config.openaiApiKey?.trim() || '',
-    openaiApiBase: (config.openaiApiBase?.trim() || OPENAI_DEFAULT_API_BASE).replace(/\/+$/, ''),
-    openaiModel: config.openaiModel?.trim() || '',
-    geminiEnabled: Boolean(config.geminiApiKey?.trim()),
-    fallbackLogged: false,
-  };
-
-  if (!state.openaiModel) {
-    state.openaiModel = inferOpenAIModel(state.openaiApiBase);
-  }
+  const openaiApiKey = config.openaiApiKey?.trim() || '';
+  const openaiApiBase = (config.openaiApiBase?.trim() || OPENAI_DEFAULT_API_BASE).replace(/\/+$/, '');
+  const openaiModel = config.openaiModel?.trim() || inferOpenAIModel(openaiApiBase);
 
   return {
     async call(prompt: string): Promise<string> {
-      if (state.geminiEnabled && state.geminiApiKey) {
-        try {
-          return await callGemini(prompt, state.geminiApiKey);
-        } catch (error) {
-          if (state.openaiApiKey) {
-            if (!state.fallbackLogged) {
-              const reason = error instanceof Error ? error.message : String(error);
-              console.warn(`[digest] Gemini failed, switching to OpenAI-compatible fallback (${state.openaiApiBase}, model=${state.openaiModel}). Reason: ${reason}`);
-              state.fallbackLogged = true;
-            }
-            state.geminiEnabled = false;
-            return callOpenAICompatible(prompt, state.openaiApiKey, state.openaiApiBase, state.openaiModel);
-          }
-          throw error;
-        }
+      if (!openaiApiKey) {
+        throw new Error('No AI API key configured. Set OPENAI_API_KEY or LOCAL_LLM_API_KEY.');
       }
-
-      if (state.openaiApiKey) {
-        return callOpenAICompatible(prompt, state.openaiApiKey, state.openaiApiBase, state.openaiModel);
-      }
-
-      throw new Error('No AI API key configured. Set GEMINI_API_KEY and/or OPENAI_API_KEY.');
+      return callOpenAICompatible(prompt, openaiApiKey, openaiApiBase, openaiModel);
     },
   };
 }
@@ -802,7 +763,7 @@ async function scoreArticlesWithAI(
     try {
       const prompt = buildScoringPrompt(batch);
       const responseText = await aiClient.call(prompt);
-      const parsed = parseJsonResponse<GeminiScoringResult>(responseText);
+      const parsed = parseJsonResponse<ScoringResult>(responseText);
       const batchScores = new Map<number, ArticleScoreBreakdown>();
 
       if (parsed.results && Array.isArray(parsed.results)) {
@@ -954,7 +915,7 @@ async function summarizeArticles(
     try {
       const prompt = buildSummaryPrompt(batch, lang);
       const responseText = await aiClient.call(prompt);
-      const parsed = parseJsonResponse<GeminiSummaryResult>(responseText);
+      const parsed = parseJsonResponse<SummaryResult>(responseText);
 
       if (parsed.results && Array.isArray(parsed.results)) {
         for (const result of parsed.results) {
@@ -1053,10 +1014,10 @@ Options:
   --help          Show this help
 
 Environment:
-  GEMINI_API_KEY   Optional but recommended. Get one at https://aistudio.google.com/apikey
-  OPENAI_API_KEY   Optional fallback key for OpenAI-compatible APIs
-  OPENAI_API_BASE  Optional fallback base URL (default: https://api.openai.com/v1)
-  OPENAI_MODEL     Optional fallback model (default: deepseek-chat for DeepSeek base, else gpt-4o-mini)
+  OPENAI_API_KEY   Scoring/summary key for OpenAI-compatible APIs
+  OPENAI_API_BASE  Scoring/summary base URL (default: https://api.openai.com/v1)
+  OPENAI_MODEL     Scoring/summary model
+  LOCAL_LLM_*      Local Hy-MT translation endpoint (default :8010 / hy-mt2-1.8b)
   FEED_CONCURRENCY Optional RSS fetch concurrency override
   AI_CONCURRENCY / SCORE_BATCH / SUMMARY_BATCH / CLIPPINGS_CONCURRENCY
   DIGEST_CACHE_DIR Optional checkpoint directory (default: .cache/digest)
@@ -1142,35 +1103,44 @@ async function main(): Promise<void> {
     }
   }
 
-  const geminiApiKey = process.env.GEMINI_API_KEY;
   const localApiKey = process.env.LOCAL_LLM_API_KEY?.trim() || '';
   const localApiBase = (process.env.LOCAL_LLM_API_BASE?.trim() || '').replace(/\/+$/, '');
   const localModel = process.env.LOCAL_LLM_MODEL?.trim() || '';
   const cloudApiKey = process.env.OPENAI_API_KEY?.trim() || '';
   const cloudApiBase = (process.env.OPENAI_API_BASE?.trim() || '').replace(/\/+$/, '');
   const cloudModel = (process.env.OPENAI_MODEL || '').trim();
-  const scoringKey = localApiKey || cloudApiKey;
-  const scoringBase = localApiBase || cloudApiBase || OPENAI_DEFAULT_API_BASE;
-  const scoringModel = localModel || cloudModel;
+  // Hy-MT 只做翻译，评分/摘要改走云端通用模型。
+  const localIsTranslateOnly = /hy-mt|hymt/i.test(localModel);
+  const scoringKey = (localIsTranslateOnly ? cloudApiKey : localApiKey) || cloudApiKey || localApiKey;
+  const scoringBase = (
+    (localIsTranslateOnly ? cloudApiBase : localApiBase) || cloudApiBase || localApiBase || OPENAI_DEFAULT_API_BASE
+  ).replace(/\/+$/, '');
+  const scoringModel = (localIsTranslateOnly ? cloudModel : localModel) || cloudModel || localModel;
 
-  const profile = resolveLlmProfile(scoringBase);
+  // 评分/摘要按评分端点选档；本地 Hy-MT 只影响剪藏翻译并发。
+  const scoringProfile = resolveLlmProfile(scoringBase);
+  const translateProfile = localApiBase ? resolveLlmProfile(localApiBase) : scoringProfile;
   aiConcurrency = aiConcurrency
-    ?? parsePositiveInt(process.env.AI_CONCURRENCY, profile.aiConcurrency);
+    ?? parsePositiveInt(process.env.AI_CONCURRENCY, scoringProfile.aiConcurrency);
   scoreBatch = scoreBatch
-    ?? parsePositiveInt(process.env.SCORE_BATCH, profile.scoreBatchSize);
+    ?? parsePositiveInt(process.env.SCORE_BATCH, scoringProfile.scoreBatchSize);
   summaryBatch = summaryBatch
-    ?? parsePositiveInt(process.env.SUMMARY_BATCH, profile.summaryBatchSize);
+    ?? parsePositiveInt(process.env.SUMMARY_BATCH, scoringProfile.summaryBatchSize);
   clippingsConcurrency = clippingsConcurrency
-    ?? parsePositiveInt(process.env.CLIPPINGS_CONCURRENCY, profile.clippingsConcurrency);
+    ?? parsePositiveInt(process.env.CLIPPINGS_CONCURRENCY, translateProfile.clippingsConcurrency);
+  const translateBatch = translateProfile.translateBatch;
+  const translateConcurrency = translateProfile.translateConcurrency;
 
-  if (!geminiApiKey && !scoringKey) {
-    console.error('[digest] Error: Missing API key. Set LOCAL_LLM_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY.');
-    console.error('[digest] Gemini key: https://aistudio.google.com/apikey');
+  if (!scoringKey) {
+    console.error('[digest] Error: Missing API key. Set OPENAI_API_KEY（评分/摘要）或 LOCAL_LLM_API_KEY。');
+    process.exit(1);
+  }
+  if (localIsTranslateOnly && !cloudApiKey) {
+    console.error('[digest] Error: 本地是 Hy-MT 翻译模型，评分/摘要需要 OPENAI_API_KEY。');
     process.exit(1);
   }
 
   const aiClient = createAIClient({
-    geminiApiKey,
     openaiApiKey: scoringKey,
     openaiApiBase: scoringBase,
     openaiModel: scoringModel,
@@ -1203,16 +1173,16 @@ async function main(): Promise<void> {
   console.log(`[digest] Top N: ${topN}`);
   console.log(`[digest] Language: ${lang}`);
   console.log(`[digest] Feed concurrency: ${feedConcurrency}`);
-  console.log(`[digest] LLM profile: ${isLocalApiBase(scoringBase) ? 'local RTX4090/Qwen' : 'cloud'}`);
+  console.log(`[digest] LLM profile: scoring=${isLocalApiBase(scoringBase) ? 'local' : 'cloud'}, translate=${localApiBase ? 'Hy-MT' : 'cloud'}`);
   console.log(`[digest] AI concurrency: ${aiConcurrency} | score-batch: ${scoreBatch} | summary-batch: ${summaryBatch}`);
-  console.log(`[digest] Clippings concurrency: ${clippingsConcurrency}`);
+  console.log(`[digest] Clippings concurrency: ${clippingsConcurrency} | translate concurrency: ${translateConcurrency}`);
   console.log(`[digest] Clippings dir: ${clippingsDir}`);
   console.log(`[digest] Output: ${outputPath}`);
   console.log(`[digest] Stage: ${checkpoint.state.stage}`);
-  console.log(`[digest] AI provider: ${geminiApiKey ? 'Gemini (primary)' : 'OpenAI-compatible (primary)'}`);
+  console.log(`[digest] AI provider: OpenAI-compatible`);
   console.log(`[digest] 评分模型: ${scoringBase} (model=${scoringModel || inferOpenAIModel(scoringBase)})`);
-  if (cloudApiKey && cloudApiBase && cloudApiBase !== localApiBase) {
-    console.log(`[digest] 云端翻译: ${cloudApiBase} (model=${cloudModel || 'qwen'})`);
+  if (localApiKey && localApiBase) {
+    console.log(`[digest] 本地翻译: ${localApiBase} (model=${localModel || 'hy-mt2-1.8b'})`);
   }
   console.log('');
 
@@ -1255,16 +1225,6 @@ async function main(): Promise<void> {
     await checkpoint.updateScore(s => {
       s.candidateLinks = articlesToScore.map(a => a.link);
     }, true);
-  }
-
-  const needsLLM =
-    !checkpoint.state.score.complete
-    || !checkpoint.state.summarizeComplete
-    || !checkpoint.state.highlightsComplete
-    || !checkpoint.state.clippingsComplete;
-
-  if (needsLLM) {
-    await ensureLLMReady();
   }
 
   // --- Stage: score ---
@@ -1385,23 +1345,18 @@ async function main(): Promise<void> {
   // --- Stage: clippings ---
   if (!checkpoint.state.clippingsComplete) {
     await checkpoint.setStage('clippings');
+    // 评分/摘要走云端时不必提前拉起本地模型；剪藏翻译才需要。
+    if (localApiKey && localApiBase) {
+      await ensureLLMReady();
+    }
     console.log(`[digest] Step 5/5: Saving full article clippings (${finalArticles.length} articles)...`);
     const translateBackends: TranslateBackend[] = [];
     if (localApiKey && localApiBase) {
       translateBackends.push({
-        name: `本地 Qwen (${localApiBase}, model=${localModel || 'qwen'})`,
+        name: `本地 Hy-MT (${localApiBase}, model=${localModel || 'hy-mt2-1.8b'})`,
         apiKey: localApiKey,
         apiBase: localApiBase,
-        model: localModel || 'qwen3.6-27b',
-      });
-    }
-    if (cloudApiKey && cloudApiBase && cloudApiBase !== localApiBase) {
-      translateBackends.push({
-        name: `云端 Qwen (${cloudApiBase}, model=${cloudModel || 'qwen'})`,
-        apiKey: cloudApiKey,
-        apiBase: cloudApiBase,
-        model: cloudModel || 'qwen-plus',
-        cloud: true,
+        model: localModel || 'hy-mt2-1.8b',
       });
     }
     const translateClient = createClippingTranslateClient(translateBackends, aiClient);
@@ -1413,8 +1368,8 @@ async function main(): Promise<void> {
       {
         skipLinks: new Set(checkpoint.state.clippingsDoneLinks),
         onSaved: link => checkpoint.markClippingDone(link),
-        translateBatch: profile.translateBatch,
-        translateConcurrency: profile.translateConcurrency,
+        translateBatch,
+        translateConcurrency,
       }
     );
     checkpoint.state.clippingsComplete = true;

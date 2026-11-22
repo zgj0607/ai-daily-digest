@@ -20,9 +20,9 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--limit", type=int, help="每个来源本次最多新抓多少篇")
     run_p.add_argument("--output-dir", type=Path, help="覆盖 Markdown 输出目录")
     run_p.add_argument("--state", type=Path, help="覆盖进度数据库路径")
-    run_p.add_argument("--article-concurrency", type=int, help="爬取并发（默认 3）")
-    run_p.add_argument("--source-concurrency", type=int, help="发现并发（默认 3）")
-    run_p.add_argument("--llm-concurrency", type=int, help="翻译/LLM 并发（默认 3）")
+    run_p.add_argument("--article-concurrency", type=int, help="爬取并发（默认见 sources.yaml，当前 8）")
+    run_p.add_argument("--source-concurrency", type=int, help="发现并发（默认见 sources.yaml，当前 6）")
+    run_p.add_argument("--llm-concurrency", type=int, help="本地翻译模型并发（默认见 sources.yaml，当前 8）")
 
     status_p = sub.add_parser("status", help="查看每个来源的爬取进度")
     status_p.add_argument("--state", type=Path, help="覆盖进度数据库路径")
@@ -30,11 +30,11 @@ def main(argv: list[str] | None = None) -> int:
     titles_p = sub.add_parser("titles", help="扫描已保存笔记，把英文标题译成中文并改文件名")
     titles_p.add_argument("--output-dir", type=Path, help="覆盖 Markdown 输出目录")
     titles_p.add_argument("--state", type=Path, help="覆盖进度数据库路径")
-    titles_p.add_argument("--llm-concurrency", type=int, help="本地模型并发（默认 3）")
+    titles_p.add_argument("--llm-concurrency", type=int, help="本地翻译模型并发（默认见 sources.yaml）")
 
     clip_p = sub.add_parser("clippings", help="扫描日报剪藏，把英文标题和未译正文一次性译成中文")
     clip_p.add_argument("--output-dir", type=Path, help=f"剪藏目录，默认 {DEFAULT_DIR}")
-    clip_p.add_argument("--llm-concurrency", type=int, help="本地模型并发（默认 3）")
+    clip_p.add_argument("--llm-concurrency", type=int, help="本地翻译模型并发（默认见 sources.yaml）")
 
     args = parser.parse_args(argv)
     settings = load_settings(args.config)

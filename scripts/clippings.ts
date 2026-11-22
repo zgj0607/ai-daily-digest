@@ -6,7 +6,9 @@ import type { AIClient, ScoredArticle } from './types.ts';
 import { parseJsonResponse, runWithConcurrency } from './utils.ts';
 
 const ARTICLE_FETCH_TIMEOUT_MS = 20_000;
-const TRANSLATE_BATCH = 6;
+// Hy-MT2 1.8B 上下文 32k。输入+译文大约对半分，按字符预算尽量填满，再开 8 路并发。
+const TRANSLATE_BATCH = 64;
+const TRANSLATE_CHAR_BUDGET = 14000;
 
 type Block = { type: 'code' | 'text'; content: string };
 
@@ -125,11 +127,21 @@ async function addBilingualTranslation(
   if (!jobs.length) return markdown;
 
   const translateBatch = options?.translateBatch ?? TRANSLATE_BATCH;
-  const translateConcurrency = options?.translateConcurrency ?? 2;
+  const translateConcurrency = options?.translateConcurrency ?? 8;
   const batches: Array<Array<{ idx: number; content: string }>> = [];
-  for (let s = 0; s < jobs.length; s += translateBatch) {
-    batches.push(jobs.slice(s, s + translateBatch));
+  let current: Array<{ idx: number; content: string }> = [];
+  let currentChars = 0;
+  for (const job of jobs) {
+    const next = currentChars + job.content.length;
+    if (current.length && (current.length >= translateBatch || next > TRANSLATE_CHAR_BUDGET)) {
+      batches.push(current);
+      current = [];
+      currentChars = 0;
+    }
+    current.push(job);
+    currentChars += job.content.length;
   }
+  if (current.length) batches.push(current);
 
   const translations = new Map<number, string>();
   await runWithConcurrency(batches.length, translateConcurrency, async (batchIndex) => {
@@ -217,6 +229,9 @@ export async function saveArticleClippings(
   }
 
   let saved = skipLinks.size;
+  // 文章级并发 × 篇内批次并发，总翻译请求控制在 translateConcurrency 内，避免 8×8 打满。
+  const globalTranslate = options?.translateConcurrency ?? 8;
+  const perArticleTranslate = Math.max(1, Math.floor(globalTranslate / Math.max(1, concurrency)));
   await runWithConcurrency(tasks.length, concurrency, async (index) => {
     const { article, name } = tasks[index]!;
     const raw = await fetchArticleMarkdown(article.link);
@@ -226,7 +241,7 @@ export async function saveArticleClippings(
     }
     const bilingual = await addBilingualTranslation(raw, aiClient, {
       translateBatch: options?.translateBatch,
-      translateConcurrency: options?.translateConcurrency,
+      translateConcurrency: perArticleTranslate,
     });
     await writeFile(`${clippingsDir}/${name}`, buildClippingMarkdown(article, bilingual), 'utf8');
     saved++;
