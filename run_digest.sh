@@ -11,6 +11,13 @@ set -euo pipefail
 # Environment is set up explicitly below instead
 export PATH="$HOME/.local/bin:$HOME/.bun/bin:$PATH"
 
+# 加载 .zshrc 中的环境变量（临时关闭 unbound variable 检查）
+if [ -f "$HOME/.zshrc" ]; then
+  set +u
+  source "$HOME/.zshrc"
+  set -u
+fi
+
 PIPELINE_DIR="${PIPELINE_DIR:-$HOME/Documents/PycharmProject/Video-Article-Generator}"
 DIGEST_DIR="/Users/zhou/Documents/PycharmProject/ai-daily-digest"
 UBUNTU_HOST="${AI_UBUNTU_HOST:-192.168.110.38}"
