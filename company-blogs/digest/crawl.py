@@ -11,7 +11,7 @@ from queue import Queue
 from urllib.parse import urljoin, urlparse
 from xml.etree import ElementTree as ET
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 
 from digest.config import Settings, Source
 from digest.content import (
@@ -168,13 +168,36 @@ class _Progress:
         )
 
 
+_GONE = re.compile(r"\bHTTP (404|410)\b", re.I)
+_RETRYABLE_ERRORS = (
+    "NavigableString",
+    "No such file or directory",
+)
+
+
+def _is_gone(message: str) -> bool:
+    return bool(_GONE.search(message or ""))
+
+
 def run(
     settings: Settings,
     only: str | None = None,
     limit: int | None = None,
 ) -> int:
     sources = settings.enabled_sources(only)
+    settings.output_dir.mkdir(parents=True, exist_ok=True)
     state = State(settings.state_db)
+    reset_n = state.reset_retryable_failures(list(_RETRYABLE_ERRORS))
+    if reset_n:
+        print(f"[digest] 已重置 {reset_n} 篇可恢复失败，准备重爬")
+    junk_n = 0
+    for row in state.open_failures():
+        if _article_url(row.url):
+            continue
+        state.skip(row.source_id, row.url, "不是文章链接")
+        junk_n += 1
+    if junk_n:
+        print(f"[digest] 已跳过 {junk_n} 条 RSS/分页/附件伪链接")
     fetcher = Fetcher(settings.request_interval_seconds)
     configure_llm_concurrency(settings.llm_concurrency)
     translator = Translator.from_env()
@@ -418,8 +441,13 @@ def _crawl_article(
         )
         return True, f"{path.parent.name}/{path.name}", saved
     except Exception as exc:
-        state.mark_failed(source.id, row.url, str(exc))
-        return False, str(exc), None
+        message = str(exc)
+        # 死链不必反复重试；解析/落盘类问题已在启动时重置。
+        if _is_gone(message):
+            state.skip(source.id, row.url, message)
+            return False, message, None
+        state.mark_failed(source.id, row.url, message)
+        return False, message, None
 
 
 def _recrawl_missing(
@@ -558,7 +586,7 @@ def _card_date(anchor) -> str:
     node = anchor
     for _ in range(5):
         parent = getattr(node, "parent", None)
-        if parent is None or not getattr(parent, "find_all", None):
+        if not isinstance(parent, Tag):
             break
         slugs = set()
         for link in parent.find_all("a", href=True):
@@ -568,7 +596,7 @@ def _card_date(anchor) -> str:
         if len(slugs) > 1:
             break
         for child in list(parent.children)[:8]:
-            if not getattr(child, "get_text", None):
+            if not hasattr(child, "get_text"):
                 continue
             text = re.sub(r"\s+", " ", child.get_text(" ", strip=True))
             if text and len(text) <= 32 and parse_date(text):
@@ -602,17 +630,34 @@ def _inertia_next(html: str, page_url: str) -> str:
     return f"{page_url}{joiner}page={nxt}"
 
 
+_NOT_ARTICLE = re.compile(
+    r"(?:/rss(?:\.xml)?/?$|/atom(?:\.xml)?/?$|/feed(?:\.xml)?/?$|/sitemap[^/]*$|"
+    r"\.(?:xml|json|css|js|png|jpe?g|gif|svg|webp|ico|pdf)(?:\?|$)|"
+    r"/page/\d+/?$|/(?:tag|tags|category|categories|author|authors|topics?)/)",
+    re.I,
+)
+
+
 def _article_url(url: str) -> bool:
-    """丢掉 javascript:void(0) 以及被拼进博客域名的 javascript(0):void。"""
+    """丢掉脚本伪链接、RSS/sitemap、附件和列表分页。"""
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return False
     lowered = url.lower()
-    return "javascript:" not in lowered and "javascript(0)" not in lowered
+    if "javascript:" in lowered or "javascript(0)" in lowered:
+        return False
+    path = parsed.path or "/"
+    if _NOT_ARTICLE.search(path):
+        return False
+    # blog/2、blog/rss.xml 这类单段伪文章
+    slug = path.rstrip("/").rsplit("/", 1)[-1].lower()
+    if slug.isdigit() or slug in {"rss", "atom", "feed", "sitemap", "index"}:
+        return False
+    return True
 
 
 def _normalize(url: str) -> str:
-    url = url.strip().split("#", 1)[0]
+    url = url.strip().replace("&amp;", "&").split("#", 1)[0]
     if url.endswith("/") and url.count("/") > 3:
         url = url.rstrip("/")
     return url

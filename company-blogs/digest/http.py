@@ -144,16 +144,15 @@ class Fetcher:
                 self._rotate_browser()
                 time.sleep(1 + attempt)
                 continue
+            if response.status_code in {404, 410}:
+                raise RuntimeError(f"HTTP {response.status_code}")
             if response.status_code in {429, 500, 502, 503, 504}:
                 last_error = RuntimeError(f"HTTP {response.status_code}")
                 time.sleep(2 ** attempt)
                 continue
-            try:
-                response.raise_for_status()
-                return response
-            except OSError as exc:
-                last_error = exc
-                time.sleep(2 ** attempt)
+            if response.status_code >= 400:
+                raise RuntimeError(f"HTTP {response.status_code}")
+            return response
         raise RuntimeError(f"抓取失败 {url}: {last_error}")
 
     def text(self, url: str) -> str:

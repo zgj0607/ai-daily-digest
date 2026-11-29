@@ -10,9 +10,13 @@ from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
+import warnings
+
 import trafilatura
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag, XMLParsedAsHTMLWarning
 from markdownify import markdownify
+
+warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 
 from digest.dates import date_only, file_stamp, parse_date
 
@@ -141,7 +145,7 @@ def _posted_on(soup: BeautifulSoup) -> datetime | None:
     node = heading
     for _ in range(25):
         node = node.find_next()
-        if node is None or not getattr(node, "name", None):
+        if not isinstance(node, Tag):
             continue
         if node.name not in {"p", "span", "div", "time"}:
             continue
@@ -166,24 +170,24 @@ def _title_date(soup: BeautifulSoup) -> datetime | None:
 
 def _near_heading(heading) -> list[str]:
     texts: list[str] = []
-    parent = heading.parent
-    nodes = [parent, parent.parent if parent is not None else None]
+    parent = heading.parent if isinstance(heading, Tag) else None
+    nodes = [parent, parent.parent if isinstance(parent, Tag) else None]
     for node in nodes:
-        if node is None:
+        if not isinstance(node, Tag):
             continue
         for child in list(node.children)[:8]:
-            if not getattr(child, "get_text", None):
-                continue
             texts.extend(_short_bits(child))
     return texts
 
 
 def _short_bits(node) -> list[str]:
+    # 纯文本节点有 get_text，没有 find_all；只用 Tag 再往下拆。
+    if not hasattr(node, "get_text"):
+        return []
     text = re.sub(r"\s+", " ", node.get_text(" ", strip=True))
     if text and len(text) <= 48:
         return [text]
-    # 纯文本节点有 get_text，没有 find_all。
-    if not getattr(node, "name", None):
+    if not isinstance(node, Tag):
         return []
     bits: list[str] = []
     for child in list(node.find_all(True, recursive=False))[:6]:
@@ -198,7 +202,7 @@ def _header_date(soup: BeautifulSoup) -> datetime | None:
     if heading is None:
         return None
     for node in heading.find_all_previous(limit=15):
-        if not getattr(node, "name", None) or node.find(True):
+        if not isinstance(node, Tag) or node.find(True):
             continue
         text = node.get_text(" ", strip=True)
         if text and len(text) <= 40:

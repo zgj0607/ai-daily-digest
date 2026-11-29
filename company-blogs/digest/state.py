@@ -267,6 +267,38 @@ class State:
             )
             self.conn.commit()
 
+    def reset_retryable_failures(self, needles: list[str]) -> int:
+        """把已知可恢复的失败改回 pending，清零 attempts，便于修复后重爬。"""
+        if not needles:
+            return 0
+        clauses = " OR ".join("error LIKE ?" for _ in needles)
+        params = [f"%{needle}%" for needle in needles]
+        with self._lock:
+            cur = self.conn.execute(
+                f"""
+                UPDATE articles
+                SET status = 'pending', attempts = 0, error = '', updated_at = ?
+                WHERE status = 'failed' AND ({clauses})
+                """,
+                [utc_now(), *params],
+            )
+            self.conn.commit()
+            return int(cur.rowcount or 0)
+
+    def open_failures(self, source_id: str | None = None) -> list[ArticleRow]:
+        """尚未放弃的失败/待抓记录，供启动时清理伪链接。"""
+        sql = """
+            SELECT * FROM articles
+            WHERE status IN ('pending', 'failed')
+        """
+        params: list[object] = []
+        if source_id:
+            sql += " AND source_id = ?"
+            params.append(source_id)
+        with self._lock:
+            rows = self.conn.execute(sql, params).fetchall()
+        return [self._article(row) for row in rows]
+
     def finish_source(self, source_id: str, bootstrapped: bool, error: str = "") -> None:
         with self._lock:
             self.conn.execute(

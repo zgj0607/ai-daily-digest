@@ -452,6 +452,9 @@ sources:
     index_url: https://www.hebbia.com/blog
     sitemap_url: https://www.hebbia.com/sitemap.xml
     include: '^https://www.hebbia.com/blog/[^/]+$'
+    exclude:
+      - '(?i)/blog/(?:rss|atom|feed|sitemap)(?:\\.xml)?$'
+      - '(?i)/blog/\\d+$'
 
   - id: fyxer
     name: Fyxer
@@ -544,6 +547,10 @@ sources:
     index_url: https://www.haptik.ai/blog
     sitemap_url: https://www.haptik.ai/sitemap.xml
     include: '^https://www.haptik.ai/blog/[^/]+$'
+    exclude:
+      - '(?i)/blog/(?:rss|atom|feed|sitemap)(?:\\.xml)?$'
+      - '(?i)\\.xml$'
+      - '(?i)/blog/\\d+$'
 
   - id: haptik-tech
     name: Haptik
@@ -551,6 +558,10 @@ sources:
     index_url: https://www.haptik.ai/tech
     sitemap_url: https://www.haptik.ai/sitemap.xml
     include: '^https://www.haptik.ai/tech/[^/]+$'
+    exclude:
+      - '(?i)/tech/(?:rss|atom|feed|sitemap)(?:\\.xml)?$'
+      - '(?i)\\.xml$'
+      - '(?i)/tech/\\d+$'
 
   - id: zapier
     name: Zapier
