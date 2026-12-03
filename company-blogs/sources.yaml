@@ -53,6 +53,21 @@ sources:
     sitemap_url: https://claude.com/sitemap.xml
     include: '^https://claude.com/resources/articles/[^/]+$'
 
+  - id: openai-research
+    name: OpenAI
+    enabled: true
+    # 研究列表在 /research/index/，正文在 /index/slug。sitemap 只收研究类，不含客户案例。
+    index_url: https://openai.com/research/index/
+    sitemap_url: https://openai.com/sitemap.xml/research/
+    include: '^https://openai.com/index/[^/]+$'
+
+  - id: openai-developers
+    name: OpenAI
+    enabled: true
+    # 开发者博客。主题页在 /blog/topic/，列表页一次给出现有文章。
+    index_url: https://developers.openai.com/blog
+    include: '^https://developers\.openai\.com/blog/[^/]+$'
+
   - id: huggingface
     name: Hugging Face
     enabled: true

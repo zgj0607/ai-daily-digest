@@ -186,8 +186,13 @@ def _cloudflare_blocked(response) -> bool:
     server = (response.headers.get("server") or "").lower()
     if "cloudflare" not in server and "cf-ray" not in response.headers:
         return False
-    snippet = response.text[:2000].lower()
-    return "attention required" in snippet or "just a moment" in snippet
+    snippet = response.text[:12000].lower()
+    return (
+        "attention required" in snippet
+        or "just a moment" in snippet
+        or "enable javascript and cookies to continue" in snippet
+        or "_cf_chl_opt" in snippet
+    )
 
 
 def _html_redirect(html: str, base_url: str) -> str:
