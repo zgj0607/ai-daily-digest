@@ -254,15 +254,6 @@ sources:
     sitemap_url: https://cognition.com/sitemap.xml
     include: '^https://cognition.com/blog/[^/]+$'
 
-  - id: mindstudio
-    name: Mindstudio
-    enabled: true
-    index_url: https://www.mindstudio.ai/blog
-    sitemap_url: https://www.mindstudio.ai/sitemap-0.xml
-    include: '^https://www.mindstudio.ai/blog/[^/]+$'
-    exclude:
-      - '^https://www.mindstudio.ai/blog/\d+$'
-
   - id: midjourney
     name: Midjourney
     enabled: true
