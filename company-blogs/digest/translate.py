@@ -164,11 +164,7 @@ def _build_client():
         or os.environ.get("LITELLM_MASTER_KEY", "").strip()
         or LOCAL_DEFAULT_API_KEY
     )
-    qiniu_key = os.environ.get("QINIUYUN_API_KEY", "").strip()
-    qiniu_base = os.environ.get("QINIUYUN_API_BASE", "").strip().rstrip("/")
-    qiniu_model = os.environ.get("QINIUYUN_MODEL", "").strip()
-
-    # 本地按 llm_concurrency 把 32k 窗口尽量填满后并发。公司博客不再调用百炼 / Gemini。
+    # 公司博客翻译只走本地 Ubuntu Hy-MT，按 llm_concurrency 填满 32k 窗口后并发。
     def _call_local(prompt: str) -> str:
         room = _output_room(prompt)
         if room is None:
@@ -188,36 +184,20 @@ def _build_client():
     pool: list[tuple[str, object, int, str]] = [
         (f"本地 Hy-MT ({local_base}, model={local_model})", _call_local, _channel_limit, "local"),
     ]
-    if qiniu_key and qiniu_base and qiniu_model and qiniu_base != local_base:
-        pool.append((
-            f"七牛云 ({qiniu_base}, model={qiniu_model})",
-            lambda prompt, key=qiniu_key, base=qiniu_base, model=qiniu_model: _call_openai(
-                prompt,
-                key,
-                base,
-                model,
-                max_tokens=16384,
-                qwen_thinking=False,
-            ),
-            _CLOUD_CEILING,
-            "cloud",
-        ))
 
     inflight = [0] * len(pool)
     closed: set[int] = set()
     cond = threading.Condition()
-    live = [_CLOUD_START if kind == "cloud" else limit for _name, _provider, limit, kind in pool]
+    live = [limit for _name, _provider, limit, _kind in pool]
     pressure_until = 0.0
     cloud_done = 0
     print(
         "[translate] "
         + " | ".join(
-            f"{name} 同时 {live[i]} 篇"
-            + (f"，最多 {limit} 篇" if kind == "cloud" else "")
-            + (f"，按 {_LOCAL_CONTEXT} token 切段" if kind == "local" else "，整篇一次请求")
-            for i, (name, _, limit, kind) in enumerate(pool)
+            f"{name} 同时 {live[i]} 篇，按 {_LOCAL_CONTEXT} token 切段"
+            for i, (name, _, _limit, _kind) in enumerate(pool)
         )
-        + ("。云端跑顺会加并发；超限只降速重试，额度用尽才关闭" if any(k == "cloud" for *_, k in pool) else "")
+        + "。已禁用云端翻译通道"
     )
 
     def _close_one(index: int) -> bool:

@@ -4,9 +4,10 @@ import argparse
 from dataclasses import replace
 from pathlib import Path
 
+from digest.clippings import DEFAULT_DIR, backfill_clipping_meta, run_clippings
 from digest.config import load_settings
+from digest.content import backfill_title_original
 from digest.crawl import run, show_status
-from digest.clippings import DEFAULT_DIR, run_clippings
 from digest.titles import run_titles
 
 
@@ -32,15 +33,41 @@ def main(argv: list[str] | None = None) -> int:
     titles_p.add_argument("--state", type=Path, help="覆盖进度数据库路径")
     titles_p.add_argument("--llm-concurrency", type=int, help="本地翻译模型并发（默认见 sources.yaml）")
 
-    clip_p = sub.add_parser("clippings", help="扫描日报剪藏，把英文标题和未译正文一次性译成中文")
+    clip_p = sub.add_parser("clippings", help="扫描日报剪藏，补 Properties，并翻译未完成的英文标题/正文")
     clip_p.add_argument("--output-dir", type=Path, help=f"剪藏目录，默认 {DEFAULT_DIR}")
     clip_p.add_argument("--llm-concurrency", type=int, help="本地翻译模型并发（默认见 sources.yaml）")
+    clip_p.add_argument(
+        "--since",
+        help="只处理文件名日期前缀 >= 该值的笔记，例如 20261122",
+    )
+    clip_p.add_argument(
+        "--skip-meta",
+        action="store_true",
+        help="跳过 Properties 回填，只做翻译",
+    )
+    clip_p.add_argument(
+        "--meta-only",
+        action="store_true",
+        help="只回填 YAML Properties，不调用翻译模型",
+    )
+
+    backfill_p = sub.add_parser(
+        "backfill-meta",
+        help="给公司博客补 title_original；可选同时回填剪藏 Properties",
+    )
+    backfill_p.add_argument("--output-dir", type=Path, help="公司博客目录，默认 sources.yaml 的 output_dir")
+    backfill_p.add_argument(
+        "--clippings-dir",
+        type=Path,
+        help=f"同时回填剪藏 Properties，默认 {DEFAULT_DIR}",
+    )
+    backfill_p.add_argument("--skip-clippings", action="store_true", help="不处理剪藏目录")
 
     args = parser.parse_args(argv)
     settings = load_settings(args.config)
     if getattr(args, "state", None):
         settings = replace(settings, state_db=args.state)
-    if getattr(args, "output_dir", None):
+    if getattr(args, "output_dir", None) and args.command != "backfill-meta":
         settings = replace(settings, output_dir=args.output_dir)
     overrides = {
         key: max(1, getattr(args, key))
@@ -55,5 +82,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "titles":
         return run_titles(settings)
     if args.command == "clippings":
-        return run_clippings(settings, args.output_dir)
+        if args.meta_only:
+            changed, scanned = backfill_clipping_meta(args.output_dir or DEFAULT_DIR)
+            print(f"[clippings] Properties 回填：改写 {changed}/{scanned}")
+            return 0 if changed or scanned else 1
+        return run_clippings(
+            settings,
+            args.output_dir,
+            since=getattr(args, "since", None),
+            skip_meta=bool(getattr(args, "skip_meta", False)),
+        )
+    if args.command == "backfill-meta":
+        company_dir = args.output_dir or settings.output_dir
+        changed, scanned = backfill_title_original(company_dir)
+        print(f"[backfill] 公司博客 title_original：改写 {changed}/{scanned} -> {company_dir}")
+        if not args.skip_clippings:
+            clip_dir = args.clippings_dir or DEFAULT_DIR
+            c_changed, c_scanned = backfill_clipping_meta(clip_dir)
+            print(f"[backfill] 剪藏 Properties：改写 {c_changed}/{c_scanned} -> {clip_dir}")
+        return 0
     return run(settings, only=args.source, limit=args.limit)

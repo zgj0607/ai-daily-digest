@@ -1,13 +1,15 @@
-"""扫描日报剪藏，把英文标题和尚未配对的英文段落一次性译成中文。"""
+"""扫描日报剪藏：补 YAML Properties、译英文标题/未译正文。"""
 from __future__ import annotations
 
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date
 from pathlib import Path
+from urllib.parse import urlparse
 
 from digest.config import Settings
-from digest.content import sanitize_filename
+from digest.content import _frontmatter_value, _quote, sanitize_filename, title_from_source
 from digest.translate import (
     Translator,
     _Block,
@@ -20,22 +22,44 @@ from digest.translate import (
 
 DEFAULT_DIR = Path("/Users/zhou/Documents/PycharmProject/my-kb/raw/clippings")
 _H1 = re.compile(r"^#\s+(.+)$")
-_FM_TITLE = re.compile(r'(?m)^title:\s*"?(.*?)"?\s*$')
-_Note = tuple[Path, str, str, list[int], list[_Block]]
+_QUOTE_SOURCE = re.compile(r"^>\s*来源:\s*\[([^\]]*)\]\(([^)]+)\)\s*$", re.M)
+_QUOTE_ORIGINAL = re.compile(r"^>\s*原文:\s*\[([^\]]*)\]\(([^)]+)\)\s*$", re.M)
+_QUOTE_PUBLISHED = re.compile(r"^>\s*发布:\s*(\d{4}-\d{2}-\d{2})\s*$", re.M)
 
 
-def run_clippings(settings: Settings, root: Path | None = None) -> int:
-    notes = _pending(root or DEFAULT_DIR)
+def run_clippings(
+    settings: Settings,
+    root: Path | None = None,
+    *,
+    since: str | None = None,
+    skip_meta: bool = False,
+) -> int:
+    target = root or DEFAULT_DIR
+    meta_changed = meta_scanned = 0
+    if not skip_meta:
+        meta_changed, meta_scanned = backfill_clipping_meta(target)
+        print(f"[clippings] Properties 回填：改写 {meta_changed}/{meta_scanned}")
+
+    notes = _pending(target, since=since)
     if not notes:
         print("[clippings] 没有需要翻译的英文标题或正文")
-        return 0
+        return 0 if meta_changed else 1
+
     work, renames = [], []
     for note in notes:
-        (work if note[3] or not _is_chinese(note[1], 0.35) else renames).append(note)
-    print(f"[clippings] 待处理 {len(notes)} 篇：翻译 {len(work)}，只改文件名 {len(renames)}")
+        if note["indexes"] or not _is_chinese(note["title"], 0.35):
+            work.append(note)
+        else:
+            renames.append(note)
+    since_note = f"，日期>={since}" if since else ""
+    print(
+        f"[clippings] 待处理 {len(notes)} 篇{since_note}："
+        f"翻译 {len(work)}，只改文件名 {len(renames)}"
+    )
     lock = threading.Lock()
     for note in renames:
-        _save(note, note[1], [], lock)
+        _write_note(note, note["title"], {}, lock)
+
     if not work:
         print(f"[clippings] 完成 {len(renames)} 篇")
         return 0
@@ -43,24 +67,28 @@ def run_clippings(settings: Settings, root: Path | None = None) -> int:
     configure_llm_concurrency(settings.llm_concurrency)
     translator = Translator.from_env()
 
-    def one(note: _Note) -> int:
-        path, title, _, indexes, blocks = note
+    def one(note: dict) -> int:
         try:
-            title_zh, translated = title, []
+            title_zh = note["title"]
+            translated: dict[int, str] = {}
+            indexes = note["indexes"]
             if indexes:
-                carry = "" if _is_chinese(title, 0.35) else title
-                got, translated = translator.translate_parts(
-                    [(index, blocks[index].content) for index in indexes], carry
-                )
+                carry = "" if _is_chinese(note["title"], 0.35) else note["title"]
+                jobs = [(index, note["blocks"][index].content) for index in indexes]
+                got, texts = translator.translate_parts(jobs, carry)
                 if got and _is_chinese(got, 0.2):
                     title_zh = got
+                for index, text in zip(indexes, texts):
+                    cleaned = (text or "").strip()
+                    if cleaned and _is_chinese(cleaned, 0.2):
+                        translated[index] = cleaned
             if not _is_chinese(title_zh, 0.35):
-                title_zh = translator.translate_title(title)
-            _save(note, title_zh, translated, lock)
+                title_zh = translator.translate_title(note["title"])
+            _write_note(note, title_zh, translated, lock)
+            return 1
         except Exception as exc:
-            print(f"[clippings] 失败 {path.name}: {exc}", flush=True)
+            print(f"[clippings] 失败 {note['path'].name}: {exc}", flush=True)
             return 0
-        return 1
 
     done = 0
     workers = max(1, min(translator.slots, len(work)))
@@ -69,24 +97,148 @@ def run_clippings(settings: Settings, root: Path | None = None) -> int:
             done += future.result()
             print(f"[clippings] 进度 {done}/{len(work)}", flush=True)
     print(f"[clippings] 完成 {done + len(renames)} 篇")
-    return 0 if done or renames else 1
+    return 0 if done or renames or meta_changed else 1
 
 
-def _pending(root: Path) -> list[_Note]:
+def backfill_clipping_meta(root: Path) -> tuple[int, int]:
+    """把旧剪藏头信息收成 YAML Properties。"""
     if not root.is_dir():
-        return []
-    notes: list[_Note] = []
+        return 0, 0
+    changed = scanned = 0
     for path in sorted(root.glob("*.md")):
         if not path.is_file() or "RSS简报" in path.name:
             continue
-        title, head, body = _split(path.read_text(encoding="utf-8"))
-        blocks = _parse_blocks(body)
+        scanned += 1
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        rebuilt = render_clipping_markdown(path, text)
+        if rebuilt != text:
+            path.write_text(rebuilt, encoding="utf-8")
+            changed += 1
+    return changed, scanned
+
+
+def render_clipping_markdown(
+    path: Path,
+    text: str,
+    *,
+    title_zh: str | None = None,
+    body_override: str | None = None,
+) -> str:
+    parsed = parse_clipping(text, path)
+    title = title_zh or parsed["title_zh"] or parsed["title"] or parsed["file_title"] or "untitled"
+    title_original = parsed["title_original"]
+    if not title_original:
+        if parsed["title"] and not _is_chinese(parsed["title"], 0.35):
+            title_original = parsed["title"]
+        else:
+            title_original = title_from_source(parsed["source"]) or title
+    body = body_override if body_override is not None else parsed["body"]
+    lines = [
+        "---",
+        f"title: {_quote(title)}",
+        f"title_original: {_quote(title_original)}",
+    ]
+    if parsed["source_name"]:
+        lines.append(f"source_name: {_quote(parsed['source_name'])}")
+    if parsed["source"]:
+        lines.append(f"source: {_quote(parsed['source'])}")
+    if parsed["published"]:
+        lines.append(f"published: {parsed['published']}")
+    lines.append(f"created: {parsed['created'] or date.today().isoformat()}")
+    lines.extend(["tags:", "  - clipping", "---", "", body.strip(), ""])
+    return "\n".join(lines)
+
+
+def parse_clipping(text: str, path: Path | None = None) -> dict:
+    file_title = re.sub(r"^\d{8}-", "", path.stem) if path else ""
+    meta = {
+        "title": "",
+        "title_zh": "",
+        "title_original": "",
+        "source": "",
+        "source_name": "",
+        "published": "",
+        "created": "",
+        "body": text,
+        "file_title": file_title,
+    }
+    if text.startswith("---\n"):
+        end = text.find("\n---\n", 3)
+        if end != -1:
+            head = text[:end]
+            body = text[end + 5 :]
+            for key in ("title", "title_original", "source", "source_name", "published", "created"):
+                value = _frontmatter_value(head, key)
+                if value:
+                    meta[key] = value
+            meta["title_zh"] = meta["title"] if _is_chinese(meta["title"], 0.35) else ""
+            meta["body"] = body
+            return meta
+
+    match = _H1.match(text.split("\n", 1)[0].strip())
+    title = match.group(1).strip() if match else ""
+    sep = text.find("\n---\n")
+    head = text[: sep + 5] if sep != -1 else text[:800]
+    body = text[sep + 5 :] if sep != -1 else (text.split("\n", 1)[1] if title else text)
+    source_m = _QUOTE_SOURCE.search(head)
+    original_m = _QUOTE_ORIGINAL.search(head)
+    published_m = _QUOTE_PUBLISHED.search(head)
+    if source_m:
+        meta["source_name"] = source_m.group(1).strip()
+        meta["source"] = source_m.group(2).strip()
+    if original_m:
+        meta["title_original"] = original_m.group(1).strip()
+        meta["source"] = original_m.group(2).strip() or meta["source"]
+    if published_m:
+        meta["published"] = published_m.group(1).strip()
+    if not meta["source_name"] and meta["source"]:
+        meta["source_name"] = urlparse(meta["source"]).hostname or ""
+    meta["title"] = title
+    meta["title_zh"] = title if _is_chinese(title, 0.35) else (file_title if _is_chinese(file_title, 0.35) else "")
+    meta["body"] = body
+    if not meta["created"]:
+        stamp = re.match(r"^(\d{4})(\d{2})(\d{2})-", path.name) if path else None
+        if stamp:
+            meta["created"] = f"{stamp.group(1)}-{stamp.group(2)}-{stamp.group(3)}"
+    return meta
+
+
+def _pending(root: Path, since: str | None = None) -> list[dict]:
+    if not root.is_dir():
+        return []
+    since_stamp = (since or "").strip()
+    notes: list[dict] = []
+    for path in sorted(root.glob("*.md")):
+        if not path.is_file() or "RSS简报" in path.name:
+            continue
+        stamp_m = re.match(r"^(\d{8})-", path.name)
+        if since_stamp and (not stamp_m or stamp_m.group(1) < since_stamp):
+            continue
+        text = path.read_text(encoding="utf-8")
+        parsed = parse_clipping(text, path)
+        blocks = _parse_blocks(parsed["body"])
         indexes = _unpaired(blocks)
-        file_title = re.sub(r"^\d{8}-", "", path.stem)
-        shown = title or file_title
-        english = not _is_chinese(shown, 0.35) or not _is_chinese(file_title, 0.35)
-        if indexes or english:
-            notes.append((path, shown, head, indexes, blocks))
+        title = parsed["title_zh"] or parsed["title"] or parsed["file_title"]
+        english = not _is_chinese(title, 0.35) or not _is_chinese(parsed["file_title"], 0.35)
+        # 只补「未成对」的英文段落；标题已是中文且没有未译段落则跳过。
+        if not indexes and not english:
+            continue
+        if not indexes and english and _is_chinese(title, 0.35):
+            # 文件名偶发英文，标题已中文：不必仅为改名进队。
+            continue
+        notes.append(
+            {
+                "path": path,
+                "title": title,
+                "title_original": parsed["title_original"],
+                "blocks": blocks,
+                "indexes": indexes,
+                "text": text,
+            }
+        )
     return notes
 
 
@@ -105,54 +257,25 @@ def _unpaired(blocks: list[_Block]) -> list[int]:
     return indexes
 
 
-def _split(text: str) -> tuple[str, str, str]:
-    if text.startswith("---\n"):
-        end = text.find("\n---\n", 3)
-        if end != -1:
-            head = text[: end + 5]
-            match = _FM_TITLE.search(head)
-            return (match.group(1).strip() if match else ""), head, text[end + 5 :]
-    match = _H1.match(text.split("\n", 1)[0].strip())
-    title = match.group(1).strip() if match else ""
-    sep = text.find("\n---\n")
-    if sep == -1:
-        rest = text.split("\n", 1)[1] if title else text
-        return title, f"# {title}\n\n" if title else "", rest
-    return title, text[: sep + 5], text[sep + 5 :]
-
-
-def _save(note: _Note, title_zh: str, translated: list[str], lock: threading.Lock) -> None:
-    path, title, head, indexes, blocks = note
-    paired = {
-        index: text.strip()
-        for index, text in zip(indexes, translated)
-        if text and text.strip() and _is_chinese(text, 0.2)
-    }
-    if _is_chinese(title_zh, 0.2) and title_zh != title:
-        head = _retitle(head, title_zh)
-    if paired:
-        parts: list[str] = []
-        for index, block in enumerate(blocks):
-            parts.append(block.content)
-            if index in paired:
-                parts.append(paired[index])
-        body = "\n\n".join(parts).strip()
-        path.write_text(f"{head}\n{body}\n" if head else body + "\n", encoding="utf-8")
-    elif head != note[2]:
-        text = path.read_text(encoding="utf-8")
-        path.write_text(head + text[len(note[2]) :], encoding="utf-8")
+def _write_note(note: dict, title_zh: str, translated: dict[int, str], lock: threading.Lock) -> None:
+    path: Path = note["path"]
+    blocks: list[_Block] = note["blocks"]
+    parts: list[str] = []
+    for index, block in enumerate(blocks):
+        parts.append(block.content)
+        zh = translated.get(index)
+        if zh:
+            parts.append(zh)
+    body = "\n\n".join(parts).strip() if translated else None
+    text = render_clipping_markdown(
+        path,
+        note["text"],
+        title_zh=title_zh if _is_chinese(title_zh, 0.2) else None,
+        body_override=body,
+    )
+    path.write_text(text, encoding="utf-8")
     if _is_chinese(title_zh, 0.2):
         _rename(path, title_zh, lock)
-
-
-def _retitle(head: str, title_zh: str) -> str:
-    line = title_zh.replace("\n", " ").replace('"', "")
-    if head.startswith("#"):
-        rest = head.split("\n", 1)[1] if "\n" in head else ""
-        return "# " + line + ("\n" + rest if rest else "")
-    if head.startswith("---"):
-        return re.sub(r"(?m)^title:.*$", f'title: "{line}"', head, count=1)
-    return head
 
 
 def _rename(path: Path, title_zh: str, lock: threading.Lock) -> None:
@@ -167,5 +290,5 @@ def _rename(path: Path, title_zh: str, lock: threading.Lock) -> None:
             target = path.with_name(f"{prefix}{stem}-{number}.md")
         else:
             return
-        if target.resolve() != path.resolve():
+        if path.exists() and target.resolve() != path.resolve():
             path.rename(target)

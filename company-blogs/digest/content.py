@@ -530,27 +530,32 @@ def write_markdown(output_dir: Path, company: str, article: Article, url: str) -
     return path
 
 
-def retitle_markdown(path: Path, title: str, url: str) -> Path:
-    """把笔记文件名改成中文标题，日期前缀保持不变。"""
+def retitle_markdown(
+    path: Path,
+    title: str,
+    url: str,
+    title_original: str = "",
+) -> Path:
+    """把笔记文件名改成中文标题，日期前缀保持不变；Properties 里同时保留原文标题。"""
     stamp = re.match(r"^(\d{8})-", path.name)
     prefix = f"{stamp.group(1)}-" if stamp else ""
     filename = f"{prefix}{sanitize_filename(title)}.md"
     if path.name == filename:
-        _set_frontmatter_title(path, title)
+        _set_frontmatter_titles(path, title, title_original)
         return path
     target = path.parent / filename
     if target.exists() and target.resolve() != path.resolve():
         digest = hashlib.sha1(url.encode()).hexdigest()[:6]
         target = path.parent / f"{prefix}{sanitize_filename(title)}-{digest}.md"
         if target.exists() and target.resolve() != path.resolve():
-            _set_frontmatter_title(path, title)
+            _set_frontmatter_titles(path, title, title_original)
             return path
     path.rename(target)
-    _set_frontmatter_title(target, title)
+    _set_frontmatter_titles(target, title, title_original)
     return target
 
 
-def _set_frontmatter_title(path: Path, title: str) -> None:
+def _set_frontmatter_titles(path: Path, title: str, title_original: str = "") -> None:
     text = path.read_text(encoding="utf-8")
     if not text.startswith("---"):
         return
@@ -558,9 +563,24 @@ def _set_frontmatter_title(path: Path, title: str) -> None:
     if end == -1:
         return
     head, body = text[:end], text[end:]
-    replaced, count = re.subn(r'(?m)^title:.*$', f"title: {_quote(title)}", head, count=1)
-    if count:
-        path.write_text(replaced + body, encoding="utf-8")
+    head = _upsert_frontmatter(head, "title", title)
+    original = title_original.strip()
+    if not original:
+        original = _frontmatter_value(head, "title_original")
+    if not original:
+        current = _frontmatter_value(head, "title")
+        # 改成中文前，若当前 title 仍是英文，就把它留作原文。
+        if current and current != title and not _has_cjk(current):
+            original = current
+    if not original:
+        original = title_from_source(_frontmatter_value(head, "source") or url_from_path(path))
+    if original:
+        head = _upsert_frontmatter(head, "title_original", original)
+    path.write_text(head + body, encoding="utf-8")
+
+
+def _set_frontmatter_title(path: Path, title: str) -> None:
+    _set_frontmatter_titles(path, title)
 
 
 def update_markdown_body(path: Path, body: str) -> None:
@@ -585,11 +605,14 @@ def read_markdown_body(path: Path) -> str:
 
 
 def _render_markdown(article: Article, company: str, url: str) -> str:
+    title = article.title.strip()
     lines = [
         "---",
-        f'title: {_quote(article.title)}',
-        f'company: {_quote(company)}',
-        f'source: {_quote(url)}',
+        f"title: {_quote(title)}",
+        # 落盘时先把原文标题记下；译成中文后 title 会改，title_original 保留。
+        f"title_original: {_quote(title)}",
+        f"company: {_quote(company)}",
+        f"source: {_quote(url)}",
     ]
     if article.author:
         lines.append(f"author: {_quote(article.author)}")
@@ -652,3 +675,92 @@ def _cites(path: Path, url: str) -> bool:
 def _quote(value: str) -> str:
     escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").strip()
     return f'"{escaped}"'
+
+
+_CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(_CJK.search(text or ""))
+
+
+def _frontmatter_value(head: str, key: str) -> str:
+    match = re.search(rf'(?m)^{re.escape(key)}:\s*(.*)$', head)
+    if not match:
+        return ""
+    value = match.group(1).strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        value = value[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    return value.strip()
+
+
+def _upsert_frontmatter(head: str, key: str, value: str) -> str:
+    line = f"{key}: {_quote(value)}"
+    replaced, count = re.subn(rf"(?m)^{re.escape(key)}:.*$", line, head, count=1)
+    if count:
+        return replaced
+    # 插在 title 后面，方便在 Obsidian Properties 里一起看。
+    if key != "title" and re.search(r"(?m)^title:", head):
+        return re.sub(r"(?m)^(title:.*)$", rf"\1\n{line}", head, count=1)
+    if head.startswith("---"):
+        return "---\n" + line + "\n" + head[4:].lstrip("\n")
+    return line + "\n" + head
+
+
+def title_from_source(url: str) -> str:
+    """从文章 URL 末段还原一个可读的英文标题，用于旧笔记补 title_original。"""
+    path = urlparse(url or "").path.rstrip("/")
+    slug = path.rsplit("/", 1)[-1] if path else ""
+    slug = re.sub(r"\.(?:html?|md|php)$", "", slug, flags=re.I)
+    slug = re.sub(r"[-_]+", " ", slug).strip()
+    if not slug or slug.isdigit() or len(slug) < 3:
+        return ""
+    return " ".join(word[:1].upper() + word[1:] for word in slug.split() if word)
+
+
+def url_from_path(path: Path) -> str:
+    try:
+        head = path.read_text(encoding="utf-8", errors="replace")[:2500]
+    except OSError:
+        return ""
+    if not head.startswith("---"):
+        return ""
+    end = head.find("\n---\n", 3)
+    return _frontmatter_value(head if end == -1 else head[:end], "source")
+
+
+def backfill_title_original(root: Path) -> tuple[int, int]:
+    """给已有公司博客补 title_original。返回 (改写数, 扫描数)。"""
+    if not root.is_dir():
+        return 0, 0
+    changed = scanned = 0
+    for path in sorted(root.rglob("*.md")):
+        if path.parent == root or not path.is_file() or "简报" in path.name:
+            continue
+        scanned += 1
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if not text.startswith("---"):
+            continue
+        end = text.find("\n---\n", 3)
+        if end == -1:
+            continue
+        head, body = text[:end], text[end:]
+        if _frontmatter_value(head, "title_original"):
+            continue
+        title = _frontmatter_value(head, "title")
+        source = _frontmatter_value(head, "source")
+        original = ""
+        if title and not _has_cjk(title):
+            original = title
+        if not original:
+            original = title_from_source(source)
+        if not original:
+            continue
+        head = _upsert_frontmatter(head, "title_original", original)
+        # title 已是中文时不动；仍是英文则保持，等 titles 命令去译。
+        path.write_text(head + body, encoding="utf-8")
+        changed += 1
+    return changed, scanned

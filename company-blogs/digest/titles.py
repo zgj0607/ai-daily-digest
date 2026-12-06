@@ -11,6 +11,7 @@ from digest.content import retitle_markdown
 from digest.state import State
 from digest.translate import Translator, _LETTERS, _is_chinese, configure_llm_concurrency
 
+
 _BATCH = 24
 _TITLE = re.compile(r'(?m)^title:\s*(.*)$')
 _SOURCE = re.compile(r'(?m)^source:\s*(.*)$')
@@ -36,7 +37,12 @@ def run_titles(settings: Settings) -> int:
                 continue
             try:
                 with rename_lock:
-                    target = retitle_markdown(path, title_zh, url or str(path))
+                    target = retitle_markdown(
+                        path,
+                        title_zh,
+                        url or str(path),
+                        title_original=title,
+                    )
                     state.rename_saved(url, title_zh, str(target))
                 ok += 1
             except Exception as exc:

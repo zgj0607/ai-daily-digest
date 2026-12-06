@@ -487,6 +487,7 @@ def _translate_saved(
         article.filepath = refetched.filepath
         path = article.filepath
     body = read_markdown_body(path)
+    title_original = article.title
     title_zh = article.title
     if len(body) < 40:
         title_zh = translator.translate_title(article.title)
@@ -500,7 +501,12 @@ def _translate_saved(
             return
         if bilingual.strip() != body.strip():
             update_markdown_body(path, bilingual)
-    path = retitle_markdown(path, title_zh or article.title, article.url)
+    path = retitle_markdown(
+        path,
+        title_zh or article.title,
+        article.url,
+        title_original=title_original,
+    )
     article.title = title_zh or article.title
     article.filepath = path
     state.mark_translated(article.source_id, article.url, title=article.title, filepath=str(path))

@@ -20,4 +20,10 @@ python3 -m digest clippings   # 扫描日报剪藏，英文标题和未译正文
 
 `bash run_digest.sh --titles` 会先启动 Ubuntu 上的本地模型，扫完标题后再关机。
 
-站点与并行参数在 `sources.yaml`（发现 6 / 爬取 8 / 翻译 8）。发现完成后立刻开爬，爬完立刻进翻译，三段重叠。按域名限速，HTTP 用浏览器指纹。`llm_concurrency` 是本地 Hy-MT2 并发。翻译走本地 Hy-MT2 1.8B（`:8010`）和可选七牛云；不再调用百炼 / Gemini。本地按 32768 token 装箱后 8 路并发；云端整篇一次请求，起步 8 最多 20。
+站点与并行参数在 `sources.yaml`（发现 6 / 爬取 8 / 翻译 8）。发现完成后立刻开爬，爬完立刻进翻译，三段重叠。按域名限速，HTTP 用浏览器指纹。`llm_concurrency` 是本地 Hy-MT2 并发。翻译只走本地 Ubuntu 上的 Hy-MT2 1.8B（`:8010`），不再使用云端翻译。Properties 里 `title` 为中文标题，`title_original` 保留英文原文标题。
+
+```bash
+python3 -m digest backfill-meta          # 给已有公司博客补 title_original，并回填剪藏 Properties
+python3 -m digest clippings --meta-only  # 只整理剪藏 YAML
+python3 -m digest clippings              # 补 Properties + 续译未完成正文
+```

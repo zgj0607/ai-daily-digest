@@ -98,16 +98,45 @@ function shouldTranslate(content: string): boolean {
   return plain.length >= 8 && !isChinese(content) && !/^!\[.*\]\(.*\)$/.test(plain) && !/^https?:\/\//.test(plain) && countLetters(plain) >= 4;
 }
 
+function parseMarkedTranslations(raw: string, expected: number): string[] {
+  const out = new Array<string>(expected).fill('');
+  const parts = raw.split(/\[\[(\d+)\]\]/);
+  // split 结果: [pre, idx, text, idx, text, ...]
+  for (let i = 1; i + 1 < parts.length; i += 2) {
+    const index = Number.parseInt(parts[i] || '', 10);
+    if (!Number.isFinite(index) || index < 0 || index >= expected) continue;
+    const text = (parts[i + 1] || '').trim();
+    if (text) out[index] = text;
+  }
+  return out;
+}
+
 async function translateBlocks(blocks: string[], aiClient: AIClient): Promise<string[]> {
   if (!blocks.length) return [];
-  const prompt = `你是沉浸式翻译助手。将以下非中文 Markdown 段落逐条译为中文。已是中文的返回空字符串 ""。保留链接和格式。只返回 JSON：\n{"translations":[{"index":0,"text":"..."}]}\n\n${blocks.map((b, i) => `--- ${i} ---\n${b}`).join('\n\n')}`;
+  // Hy-MT 适合按 [[序号]] 标记翻译，不要逼它吐 JSON（否则解析失败会整批空译）。
+  const prompt = [
+    '你是沉浸式翻译助手。下面每个 [[序号]] 对应一个原文段落，请逐段译成中文。',
+    '必须原样保留每一个 [[序号]]，该段译文紧跟在自己的标记后面。',
+    '一段只译一段：不要合并，不要拆开，不要调换顺序，不要漏序号。',
+    '不要重复原文，不要输出解释。保留链接、图片和 Markdown 格式。已是中文的段落，标记后留空。',
+    '',
+    blocks.map((block, index) => `[[${index}]]\n${block}`).join('\n\n'),
+  ].join('\n');
   try {
-    const parsed = parseJsonResponse<{ translations: Array<{ index: number; text: string }> }>(await aiClient.call(prompt));
-    const out = new Array<string>(blocks.length).fill('');
-    for (const item of parsed.translations || []) {
-      if (item.index >= 0 && item.index < blocks.length && item.text) out[item.index] = item.text.trim();
+    const raw = await aiClient.call(prompt);
+    const marked = parseMarkedTranslations(raw, blocks.length);
+    if (marked.some(Boolean)) return marked;
+    // 兜底：偶发模型仍回 JSON
+    try {
+      const parsed = parseJsonResponse<{ translations: Array<{ index: number; text: string }> }>(raw);
+      const out = new Array<string>(blocks.length).fill('');
+      for (const item of parsed.translations || []) {
+        if (item.index >= 0 && item.index < blocks.length && item.text) out[item.index] = item.text.trim();
+      }
+      return out;
+    } catch {
+      return blocks.map(() => '');
     }
-    return out;
   } catch {
     return blocks.map(() => '');
   }
@@ -188,13 +217,29 @@ async function fetchArticleMarkdown(url: string): Promise<string | null> {
   }
 }
 
+function yamlQuote(value: string): string {
+  return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, ' ').trim()}"`;
+}
+
 function buildClippingMarkdown(article: ScoredArticle, content: string): string {
+  const titleZh = (article.titleZh || article.title || 'untitled').trim();
+  const titleOriginal = (article.title || titleZh).trim();
+  const published = article.pubDate.toISOString().slice(0, 10);
+  const created = new Date().toISOString().slice(0, 10);
   return [
-    `# ${article.titleZh || article.title}`, '',
-    `> 来源: [${article.sourceName}](${article.sourceUrl})`,
-    `> 原文: [${article.title}](${article.link})`,
-    `> 发布: ${article.pubDate.toISOString().slice(0, 10)}`, '',
-    '---', '', content,
+    '---',
+    `title: ${yamlQuote(titleZh)}`,
+    `title_original: ${yamlQuote(titleOriginal)}`,
+    `source_name: ${yamlQuote(article.sourceName || '')}`,
+    `source: ${yamlQuote(article.link)}`,
+    `published: ${published}`,
+    `created: ${created}`,
+    'tags:',
+    '  - clipping',
+    '---',
+    '',
+    content.trim(),
+    '',
   ].join('\n');
 }
 
