@@ -397,9 +397,10 @@ sources:
     sitemap_url: https://www.retellai.com/sitemap.xml
     include: '^https://www.retellai.com/blog/[^/]+$'
 
+  # robinai.com 目前无 A/AAAA 记录（Google Cloud DNS 空解析），TLS 会直接断连；站点恢复后再打开。
   - id: robin
     name: Robin
-    enabled: true
+    enabled: false
     index_url: https://robinai.com/news-and-resources/blog
     sitemap_url: https://robinai.com/sitemaps-1-sitemap.xml
     include: '^https://robinai.com/news-and-resources/blog/[^/]+$'

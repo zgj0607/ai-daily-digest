@@ -532,9 +532,15 @@ def _discover(source: Source, fetcher: Fetcher) -> dict[str, _Item]:
         return url if _article_url(url) and source.accepts(url) else ""
 
     if source.sitemap_url:
-        for url, lastmod in _sitemap_urls(fetcher, source.sitemap_url, 0):
-            if url := accept(url):
-                items[url] = _Item(url=url, lastmod=to_iso(parse_date(lastmod)) if lastmod else "")
+        try:
+            for url, lastmod in _sitemap_urls(fetcher, source.sitemap_url, 0):
+                if url := accept(url):
+                    items[url] = _Item(url=url, lastmod=to_iso(parse_date(lastmod)) if lastmod else "")
+        except Exception as exc:
+            # sitemap 偶发 SSL/5xx 时不要整源失败，继续用列表页/RSS 兜底。
+            if not source.index_url and not source.feed_url:
+                raise
+            print(f"[digest] sitemap 失败，改走列表/RSS {source.id}: {exc}")
     if source.index_url:
         index_path = urlparse(source.index_url).path.rstrip("/")
         links, dated = _index_links(fetcher, source.index_url)
