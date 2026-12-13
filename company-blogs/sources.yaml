@@ -76,12 +76,15 @@ sources:
     sitemap_url: https://huggingface.co/sitemap-blog.xml
     include: '^https://huggingface.co/blog/.+'
 
-  - id: aisera
-    name: Aisera
+  # Aisera 已被 Automation Anywhere 收购，博客迁到 AA 官网
+  - id: automation-anywhere
+    name: Automation Anywhere
     enabled: true
-    index_url: https://aisera.com/blog/
-    sitemap_url: https://aisera.com/post-sitemap.xml
-    include: '^https://aisera.com/blog/[^/]+$'
+    index_url: https://www.automationanywhere.com/company/blog
+    sitemap_url: https://www.automationanywhere.com/sitemap/sitemap.xml
+    include: '^https://www\.automationanywhere\.com/company/blog/[^/]+(/[^/]+)?$'
+    exclude:
+      - '^https://www\.automationanywhere\.com/company/blog/browse'
 
   - id: intercom
     name: Intercom
