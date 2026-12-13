@@ -191,6 +191,39 @@ class State:
             )
             self.conn.commit()
 
+    def mark_untranslated(
+        self,
+        source_id: str,
+        url: str,
+        error: str = "",
+        *,
+        title: str = "",
+        filepath: str = "",
+    ) -> None:
+        """翻译失败保留原文时记为未译，下次启动可再进 needs_translate。"""
+        with self._lock:
+            self.conn.execute(
+                """
+                UPDATE articles
+                SET translated = 0, error = ?,
+                    title = CASE WHEN ? != '' THEN ? ELSE title END,
+                    filepath = CASE WHEN ? != '' THEN ? ELSE filepath END,
+                    updated_at = ?
+                WHERE source_id = ? AND url = ?
+                """,
+                (
+                    (error or "")[:500],
+                    title,
+                    title,
+                    filepath,
+                    filepath,
+                    utc_now(),
+                    source_id,
+                    url,
+                ),
+            )
+            self.conn.commit()
+
     def rename_saved(self, url: str, title: str, filepath: str) -> None:
         """只改已保存文章的标题和路径，不改变是否已翻译。"""
         if not url:

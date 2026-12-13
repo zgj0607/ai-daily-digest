@@ -16,6 +16,10 @@ from digest.ui import board
 LOCAL_DEFAULT_HOST = "192.168.110.38"
 LOCAL_DEFAULT_MODEL = "hy-mt2-1.8b"
 LOCAL_DEFAULT_API_KEY = "sk-litellm-local"
+
+
+class TranslationFailed(RuntimeError):
+    """整篇未能译出、回退原文。调用方应把数据库记为未翻译。"""
 # 七牛等云端一篇尽量一次请求。并发起步 8，跑顺就加。
 _ONE_CALL_CHARS = 24000
 _SPLIT_CHARS = 18000
@@ -138,9 +142,9 @@ class Translator:
             else:
                 failed += 1
         if not translations:
-            if failed:
-                board.log_translate(f"[translate] 翻译失败（{failed} 段未译出），保留原文")
-            return title_zh, markdown
+            message = f"翻译失败（{failed} 段未译出），保留原文"
+            board.log_translate(f"[translate] {message}")
+            raise TranslationFailed(message)
         if failed:
             board.log_translate(f"[translate] 警告: {failed} 个段落未译出，已译段落保留双语，其余保留原文")
 

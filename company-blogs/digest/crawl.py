@@ -495,10 +495,16 @@ def _translate_saved(
         try:
             title_zh, bilingual = translator.add_bilingual(body, article.title)
         except Exception as exc:
-            # 翻译失败保留原文，仍标记为已处理以免死循环；needs_translate 不再捡起
+            # 失败保留原文，并记未翻译，下次重启任务会再试。
             board.log_translate(f"[{article.source_id}] 翻译异常，保留原文: {exc}")
-            state.mark_translated(article.source_id, article.url)
-            return
+            state.mark_untranslated(
+                article.source_id,
+                article.url,
+                str(exc),
+                title=article.title,
+                filepath=str(path),
+            )
+            raise
         if bilingual.strip() != body.strip():
             update_markdown_body(path, bilingual)
     path = retitle_markdown(
