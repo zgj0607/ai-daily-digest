@@ -7,37 +7,37 @@
 #   bash run_digest.sh --clippings  只翻译日报剪藏里的英文标题和未译正文（先启动 Ubuntu）
 set -euo pipefail
 
-# .zshrc removed: causes unbound variable errors under set -euo pipefail
-# Environment is set up explicitly below instead
+# .zshrc 含 zsh 专用指令（如 autoload），在 sh/bash 下不能直接 source；
+# 下面统一用 _read_env_assign 按变量名安全提取。
 export PATH="$HOME/.local/bin:$HOME/.bun/bin:$PATH"
-
-# 加载 .zshrc 中的环境变量（临时关闭 unbound variable 检查）
-if [ -f "$HOME/.zshrc" ]; then
-  set +u
-  source "$HOME/.zshrc"
-  set -u
-fi
 
 PIPELINE_DIR="${PIPELINE_DIR:-$HOME/Documents/PycharmProject/Video-Article-Generator}"
 DIGEST_DIR="/Users/zhou/Documents/PycharmProject/ai-daily-digest"
 UBUNTU_HOST="${AI_UBUNTU_HOST:-192.168.110.38}"
 
-# 云端千问读 OPENAI_*，七牛云读 QINIUYUN_*。交互式 shell 没带上时，从 ~/.zshrc 补齐。
-_zshrc_assign() {
-  local name="$1" line
-  [ -f "$HOME/.zshrc" ] || return 0
-  line=$(grep -E "^[[:space:]]*(export[[:space:]]+)?${name}=" "$HOME/.zshrc" | tail -1 || true)
+# 云端千问读 OPENAI_*，七牛云读 QINIUYUN_*，飞书读 HERMES_FEISHU_TARGET。
+# 交互式 shell 没带上时，依次从 ~/.zshrc、~/.hermes/.env 补齐。
+_read_env_assign() {
+  local file="$1" name="$2" line
+  [ -f "$file" ] || return 0
+  line=$(grep -E "^[[:space:]]*(export[[:space:]]+)?${name}=" "$file" | tail -1 || true)
   [ -n "$line" ] || return 0
   printf '%s' "$line" | sed -E "s/^[^=]*=//; s/^[[:space:]]*//; s/[[:space:]]*$//; s/^[\"']//; s/[\"']$//"
 }
-[ -n "${OPENAI_API_KEY:-}" ] || OPENAI_API_KEY="$(_zshrc_assign OPENAI_API_KEY)"
-[ -n "${OPENAI_API_BASE:-}" ] || OPENAI_API_BASE="$(_zshrc_assign OPENAI_API_BASE)"
-[ -n "${OPENAI_MODEL:-}" ] || OPENAI_MODEL="$(_zshrc_assign OPENAI_MODEL)"
-[ -n "${QINIUYUN_API_KEY:-}" ] || QINIUYUN_API_KEY="$(_zshrc_assign QINIUYUN_API_KEY)"
-[ -n "${QINIUYUN_API_BASE:-}" ] || QINIUYUN_API_BASE="$(_zshrc_assign QINIUYUN_API_BASE)"
-[ -n "${QINIUYUN_MODEL:-}" ] || QINIUYUN_MODEL="$(_zshrc_assign QINIUYUN_MODEL)"
-export OPENAI_API_KEY OPENAI_API_BASE OPENAI_MODEL
-export QINIUYUN_API_KEY QINIUYUN_API_BASE QINIUYUN_MODEL
+_fill_var() {
+  local name="$1" val=""
+  eval "val=\"\${$name:-}\""
+  [ -n "$val" ] || val="$(_read_env_assign "$HOME/.zshrc" "$name")"
+  [ -n "$val" ] || val="$(_read_env_assign "$HOME/.hermes/.env" "$name")"
+  eval "export $name=\"\$val\""
+}
+_fill_var OPENAI_API_KEY
+_fill_var OPENAI_API_BASE
+_fill_var OPENAI_MODEL
+_fill_var QINIUYUN_API_KEY
+_fill_var QINIUYUN_API_BASE
+_fill_var QINIUYUN_MODEL
+_fill_var HERMES_FEISHU_TARGET
 _cloud_key="$OPENAI_API_KEY"
 _cloud_base="$OPENAI_API_BASE"
 _cloud_model="$OPENAI_MODEL"
