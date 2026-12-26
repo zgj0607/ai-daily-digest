@@ -87,9 +87,9 @@ LLM_MODELS="http://${UBUNTU_HOST}:8010/v1/models"
 LLM_MODEL_NAME="${LOCAL_LLM_MODEL}"
 
 llm_ready() {
-  [ "$(curl -sS -o /dev/null -w '%{http_code}' "$LLM_HEALTH" 2>/dev/null || true)" = "200" ] || return 1
+  [ "$(curl -sS --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}' "$LLM_HEALTH" 2>/dev/null || true)" = "200" ] || return 1
   local n
-  n=$(curl -sS "$LLM_MODELS" 2>/dev/null | python3 -c "import sys,json; print(len(json.load(sys.stdin).get('data',[])))" 2>/dev/null || echo 0)
+  n=$(curl -sS --connect-timeout 2 --max-time 5 "$LLM_MODELS" 2>/dev/null | python3 -c "import sys,json; print(len(json.load(sys.stdin).get('data',[])))" 2>/dev/null || echo 0)
   [ "${n:-0}" -gt 0 ]
 }
 
