@@ -507,13 +507,16 @@ def _translate_saved(
             raise
         if bilingual.strip() != body.strip():
             update_markdown_body(path, bilingual)
+    final_title = title_zh or article.title
+    filename_title = translator.summarize_title_for_filename(final_title)
     path = retitle_markdown(
         path,
-        title_zh or article.title,
+        final_title,
         article.url,
         title_original=title_original,
+        filename_title=filename_title,
     )
-    article.title = title_zh or article.title
+    article.title = final_title
     article.filepath = path
     state.mark_translated(article.source_id, article.url, title=article.title, filepath=str(path))
 

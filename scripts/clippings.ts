@@ -9,6 +9,8 @@ const ARTICLE_FETCH_TIMEOUT_MS = 20_000;
 // Hy-MT2 1.8B 上下文 32k。输入+译文大约对半分，按字符预算尽量填满，再开 8 路并发。
 const TRANSLATE_BATCH = 64;
 const TRANSLATE_CHAR_BUDGET = 14000;
+// Android/Linux 文件名上限为 255 字节（UTF-8）。留足 YYYYMMDD-、-2、.md 的余量。
+const MAX_FILENAME_BYTES = 210;
 
 type Block = { type: 'code' | 'text'; content: string };
 
@@ -22,8 +24,21 @@ function formatDateCompact(date = new Date()): string {
   return `${y}${m}${d}`;
 }
 
-/** Android / FAT / MediaStore 友好的文件名：去掉冒号、竖线等，并压缩空白 */
-function sanitizeFilename(title: string): string {
+function truncateUtf8(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let result = '';
+  let bytes = 0;
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (bytes + chBytes > maxBytes) break;
+    result += ch;
+    bytes += chBytes;
+  }
+  return result.trim();
+}
+
+/** Android / FAT / MediaStore 友好的文件名：去掉冒号、竖线等，并按 UTF-8 字节数兜底 */
+function sanitizeFilename(title: string, maxBytes = MAX_FILENAME_BYTES): string {
   const cleaned = title
     .normalize('NFKC') // 全角 ：｜ 等转为半角后再剔除
     .replace(/[\u0000-\u001f\u007f\u200b-\u200f\ufeff]/g, '') // 控制符 / 零宽字符
@@ -35,7 +50,29 @@ function sanitizeFilename(title: string): string {
     .replace(/[.．\s]+$/g, '') // 再清一次尾部点/空白，避免 `.md` 前多空格
     .slice(0, 120)
     .trim();
-  return cleaned || 'untitled';
+  const bounded = truncateUtf8(cleaned, maxBytes).replace(/[.．\s]+$/g, '').trim();
+  return bounded || 'untitled';
+}
+
+/** 标题超过 Android/Linux 255 字节安全上限时，先让大模型总结成简短标题作为文件名 */
+async function summarizeTitleForFilename(title: string, aiClient: AIClient): Promise<string> {
+  const cleaned = (title || '').replace(/\s+/g, ' ').trim();
+  if (!cleaned || Buffer.byteLength(cleaned, 'utf8') <= MAX_FILENAME_BYTES) {
+    return cleaned;
+  }
+  const prompt =
+    '你是技术编辑。下面这篇文章标题太长，无法直接作为手机端文件名。' +
+    '请在不丢失核心主题的前提下，把它精炼总结为一个 35 字以内的简短中文标题。' +
+    '只返回总结后的标题一行，不要引号、书名号、序号或任何解释。\n\n' +
+    cleaned;
+  try {
+    const raw = (await aiClient.call(prompt)).trim();
+    const firstLine = raw.split(/\r?\n/)[0]?.trim().replace(/^["'“”《》【】]+|["'“”《》【】]+$/g, '').trim() || '';
+    if (firstLine) return firstLine;
+  } catch (err) {
+    console.warn(`[digest] 长标题总结失败，回退字节截断: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return cleaned;
 }
 
 function parseBlocks(markdown: string): Block[] {
@@ -259,15 +296,17 @@ export async function saveArticleClippings(
   const datePrefix = formatDateCompact();
   const used = new Set<string>();
   const skipLinks = options?.skipLinks || new Set<string>();
-  const tasks = articles
-    .filter(article => !skipLinks.has(article.link))
-    .map(article => {
-      const base = sanitizeFilename(article.titleZh || article.title);
-      let name = `${datePrefix}-${base}.md`;
-      for (let n = 2; used.has(name); n++) name = `${datePrefix}-${base}-${n}.md`;
-      used.add(name);
-      return { article, name };
-    });
+  const pending = articles.filter(article => !skipLinks.has(article.link));
+  const tasks: Array<{ article: ScoredArticle; name: string }> = [];
+  for (const article of pending) {
+    const rawTitle = article.titleZh || article.title;
+    const filenameTitle = await summarizeTitleForFilename(rawTitle, aiClient);
+    const base = sanitizeFilename(filenameTitle);
+    let name = `${datePrefix}-${base}.md`;
+    for (let n = 2; used.has(name); n++) name = `${datePrefix}-${base}-${n}.md`;
+    used.add(name);
+    tasks.push({ article, name });
+  }
 
   if (skipLinks.size > 0) {
     console.log(`[digest] Clippings resume: skip ${skipLinks.size}, remaining ${tasks.length}`);

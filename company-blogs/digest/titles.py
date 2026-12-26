@@ -36,12 +36,14 @@ def run_titles(settings: Settings) -> int:
             if not title_zh or title_zh == title or not _is_chinese(title_zh, 0.2):
                 continue
             try:
+                filename_title = translator.summarize_title_for_filename(title_zh)
                 with rename_lock:
                     target = retitle_markdown(
                         path,
                         title_zh,
                         url or str(path),
                         title_original=title,
+                        filename_title=filename_title,
                     )
                     state.rename_saved(url, title_zh, str(target))
                 ok += 1

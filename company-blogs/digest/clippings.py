@@ -84,7 +84,8 @@ def run_clippings(
                         translated[index] = cleaned
             if not _is_chinese(title_zh, 0.35):
                 title_zh = translator.translate_title(note["title"])
-            _write_note(note, title_zh, translated, lock)
+            filename_title = translator.summarize_title_for_filename(title_zh)
+            _write_note(note, title_zh, translated, lock, filename_title=filename_title)
             return 1
         except Exception as exc:
             print(f"[clippings] 失败 {note['path'].name}: {exc}", flush=True)
@@ -257,7 +258,14 @@ def _unpaired(blocks: list[_Block]) -> list[int]:
     return indexes
 
 
-def _write_note(note: dict, title_zh: str, translated: dict[int, str], lock: threading.Lock) -> None:
+def _write_note(
+    note: dict,
+    title_zh: str,
+    translated: dict[int, str],
+    lock: threading.Lock,
+    *,
+    filename_title: str = "",
+) -> None:
     path: Path = note["path"]
     blocks: list[_Block] = note["blocks"]
     parts: list[str] = []
@@ -275,7 +283,7 @@ def _write_note(note: dict, title_zh: str, translated: dict[int, str], lock: thr
     )
     path.write_text(text, encoding="utf-8")
     if _is_chinese(title_zh, 0.2):
-        _rename(path, title_zh, lock)
+        _rename(path, filename_title or title_zh, lock)
 
 
 def _rename(path: Path, title_zh: str, lock: threading.Lock) -> None:

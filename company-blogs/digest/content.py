@@ -508,7 +508,19 @@ _SPACES = re.compile(r"[\s\u3000]+")
 _TRAILING_DOT_SPACE = re.compile(r"[.．\s]+$")
 
 
-def sanitize_filename(title: str, max_len: int = 120) -> str:
+# Android/Linux 文件名上限为 255 字节（UTF-8）。留足 YYYYMMDD-、-hash、.md 的余量。
+MAX_FILENAME_BYTES = 210
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """按 UTF-8 字节数截断，避免切坏多字节字符。"""
+    if len(text.encode("utf-8")) <= max_bytes:
+        return text
+    raw = text.encode("utf-8")[:max_bytes]
+    return raw.decode("utf-8", errors="ignore").strip()
+
+
+def sanitize_filename(title: str, max_len: int = 120, max_bytes: int = MAX_FILENAME_BYTES) -> str:
     cleaned = unicodedata.normalize("NFKC", title or "")
     cleaned = _CONTROL.sub("", cleaned)
     cleaned = _ILLEGAL.sub("", cleaned)
@@ -516,6 +528,7 @@ def sanitize_filename(title: str, max_len: int = 120) -> str:
     cleaned = _TRAILING_DOTS.sub("", cleaned)
     cleaned = _SPACES.sub(" ", cleaned).strip()
     cleaned = _TRAILING_DOT_SPACE.sub("", cleaned)[:max_len].strip()
+    cleaned = _truncate_utf8(cleaned, max_bytes)
     return _TRAILING_DOT_SPACE.sub("", cleaned) or "untitled"
 
 
@@ -535,18 +548,20 @@ def retitle_markdown(
     title: str,
     url: str,
     title_original: str = "",
+    filename_title: str = "",
 ) -> Path:
     """把笔记文件名改成中文标题，日期前缀保持不变；Properties 里同时保留原文标题。"""
     stamp = re.match(r"^(\d{8})-", path.name)
     prefix = f"{stamp.group(1)}-" if stamp else ""
-    filename = f"{prefix}{sanitize_filename(title)}.md"
+    stem = sanitize_filename(filename_title or title)
+    filename = f"{prefix}{stem}.md"
     if path.name == filename:
         _set_frontmatter_titles(path, title, title_original)
         return path
     target = path.parent / filename
     if target.exists() and target.resolve() != path.resolve():
         digest = hashlib.sha1(url.encode()).hexdigest()[:6]
-        target = path.parent / f"{prefix}{sanitize_filename(title)}-{digest}.md"
+        target = path.parent / f"{prefix}{stem}-{digest}.md"
         if target.exists() and target.resolve() != path.resolve():
             _set_frontmatter_titles(path, title, title_original)
             return path

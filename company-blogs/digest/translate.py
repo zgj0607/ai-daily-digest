@@ -102,6 +102,24 @@ class Translator:
             return [self.translate_title(title) for title in cleaned]
         return [_accept_title(original, text) or self.translate_title(original) for original, text in zip(cleaned, marked)]
 
+    def summarize_title_for_filename(self, title: str, max_bytes: int = 210) -> str:
+        """标题过长（超过 Android/Linux 255 字节安全上限）时，总结成简短标题作文件名。"""
+        cleaned = re.sub(r"\s+", " ", title or "").strip()
+        if not cleaned or len(cleaned.encode("utf-8")) <= max_bytes:
+            return cleaned
+        prompt = (
+            "你是技术编辑。下面这篇文章标题太长，无法直接作为手机端文件名。"
+            "请在不丢失核心主题的前提下，把它精炼总结为一个 35 字以内的简短中文标题。"
+            "只返回总结后的标题一行，不要引号、书名号、序号或任何解释。\n\n"
+            + cleaned
+        )
+        try:
+            text = self.complete(prompt)
+        except Exception:
+            return cleaned
+        short = _accept_title(cleaned, text)
+        return short or cleaned
+
     def translate_parts(self, parts: list[tuple[int, str]], title: str = "") -> tuple[str, list[str]]:
         """整篇一次请求。parts 是 (序号, 原文)，返回 (中文标题, 与 parts 对齐的译文)。"""
         if self._translate_jobs is not None:
